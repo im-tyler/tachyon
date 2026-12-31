@@ -17,10 +17,13 @@ use std::time::Instant;
 
 use cache::{clear_skip, find_workspace_root, is_skipped, list_skips, record_skip};
 use detect::{Lang, detect_lang, extract_lang_flag};
-use linker::{apply_fast_linker, detect_fast_linker};
-use router::{has_cargo_only_check_flags, has_power_flag, is_blaze_unsupported_error};
+use linker::{apply_fast_linker, cargo_config_target_dir, detect_fast_linker};
+use router::{
+    has_cargo_only_check_flags, has_power_flag, is_blaze_unsupported_error, is_blaze_usage_error,
+};
 use tools::{
-    ToolPaths, bun_supports_check, list_rustup_toolchains, pick_forge_toolchain, tool_version,
+    ToolPaths, bun_supports_check, forge_backends, list_rustup_toolchains, pick_forge_toolchain,
+    tool_version, toolchain_has_forge_backend,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -203,6 +206,14 @@ fn run_rust_check(paths: &ToolPaths, args: &[String]) -> ExitCode {
                 String::from_utf8_lossy(&out.stderr)
             );
             let no_fallback = env::var("TACH_NO_FALLBACK").as_deref() == Ok("1");
+            if !no_fallback && is_blaze_usage_error(&combined) {
+                eprintln!(
+                    "[tach] blaze does not accept these flags -> falling back to mbx check"
+                );
+                let mut cargs = vec!["check".to_string()];
+                cargs.extend(clean_args);
+                return run_mbx_or_cargo(paths, &cargs, false, false);
+            }
             if !no_fallback && is_blaze_unsupported_error(&combined) {
                 record_skip("blaze", &ws_root, &blaze_ver);
                 eprintln!(
@@ -278,7 +289,7 @@ fn run_rust_ship(paths: &ToolPaths, args: &[String]) -> ExitCode {
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    apply_fast_linker(&mut cmd);
+    let _linker_guard = apply_fast_linker(&mut cmd);
     finish_status("cargo --release (LLVM)", cmd.status(), t0)
 }
 
@@ -320,18 +331,59 @@ fn run_forge(paths: &ToolPaths, subcmd: &str, args: &[String]) -> ExitCode {
     if let Some(fh) = &paths.forge_home {
         cmd.env("FORGE_HOME", fh);
     }
+    // Said plainly which compiler does the work: without a rustc Forge
+    // has a backend for, it prints one warning of its own and builds
+    // everything with LLVM, and the speed the README promises is not
+    // there.
     let chosen_tc = pick_forge_toolchain(paths.forge_home.as_deref());
-    if let Some(tc) = &chosen_tc {
-        cmd.env("RUSTUP_TOOLCHAIN", tc);
-        eprintln!("[tach] forge {subcmd} (toolchain {tc}, zero LLVM)");
-    } else {
-        eprintln!("[tach] forge {subcmd}");
-    }
-    apply_fast_linker(&mut cmd);
+    let note = match &chosen_tc {
+        Some(tc) => {
+            cmd.env("RUSTUP_TOOLCHAIN", tc);
+            if toolchain_has_forge_backend(tc, paths.forge_home.as_deref()) {
+                format!("(toolchain {tc}, zero LLVM)")
+            } else {
+                format!(
+                    "(toolchain {tc}): LLVM compiles this build; {}",
+                    forge_backend_hint(paths.forge_home.as_deref(), Some(tc))
+                )
+            }
+        }
+        None => format!(
+            ": LLVM compiles this build; {}",
+            forge_backend_hint(paths.forge_home.as_deref(), None)
+        ),
+    };
+    eprintln!("[tach] forge {subcmd} {note}");
+    let _linker_guard = apply_fast_linker(&mut cmd);
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     finish_status(&format!("forge {subcmd}"), cmd.status(), t0)
+}
+
+/// Why a Forge build runs on LLVM, and the one line that changes it.
+fn forge_backend_hint(forge_home: Option<&Path>, chosen: Option<&str>) -> String {
+    let backends = forge_backends(forge_home);
+    match backends.first() {
+        None => "no Forge backend is installed (run `tach update rust`)".to_string(),
+        Some(newest) => {
+            let env_forced = env::var("RUSTUP_TOOLCHAIN")
+                .ok()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if env_forced && let Some(tc) = chosen {
+                format!(
+                    "RUSTUP_TOOLCHAIN={tc} overrides auto-selection (Forge backends: {}); unset it or install {newest}",
+                    backends.join(", ")
+                )
+            } else {
+                format!(
+                    "no installed rustc has a Forge backend ({}); `rustup toolchain install {newest}` gives it",
+                    backends.join(", ")
+                )
+            }
+        }
+    }
 }
 
 fn run_mbx_or_cargo(
@@ -359,7 +411,7 @@ fn run_mbx_or_cargo(
     if fast_debug && env::var_os("CARGO_PROFILE_DEV_DEBUG").is_none() {
         cmd.env("CARGO_PROFILE_DEV_DEBUG", "line-tables-only");
     }
-    apply_fast_linker(&mut cmd);
+    let _linker_guard = apply_fast_linker(&mut cmd);
     let status = cmd.status();
     if print_timer {
         finish_status(label, status, t0)
@@ -391,47 +443,7 @@ fn has_custom_target_dir(args: &[String]) -> bool {
         return true;
     }
     let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-    cargo_config_sets_target_dir(&cwd)
-}
-
-fn cargo_config_sets_target_dir(start: &Path) -> bool {
-    let mut cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
-    loop {
-        for rel in [".cargo/config.toml", ".cargo/config"] {
-            let p = cur.join(rel);
-            if let Ok(contents) = std::fs::read_to_string(&p)
-                && toml_has_build_target_dir(&contents)
-            {
-                return true;
-            }
-        }
-        if !cur.pop() {
-            break;
-        }
-    }
-    false
-}
-
-fn toml_has_build_target_dir(contents: &str) -> bool {
-    let mut in_build = false;
-    for raw_line in contents.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_build = line == "[build]";
-            continue;
-        }
-        if in_build
-            && let Some((key, val)) = line.split_once('=')
-            && key.trim() == "target-dir"
-            && !val.trim().is_empty()
-        {
-            return true;
-        }
-    }
-    false
+    cargo_config_target_dir(&cwd).is_some()
 }
 
 fn finish_status(
@@ -478,12 +490,20 @@ fn run_doctor() -> ExitCode {
     print_tool("mbx    ", paths.mbx.as_deref());
     print_tool("forge  ", paths.forge.as_deref());
     if let Some(fh) = &paths.forge_home {
-        let tc = pick_forge_toolchain(Some(fh)).unwrap_or_else(|| "none matched".to_string());
-        println!(
-            "           FORGE_HOME={} (auto toolchain: {})",
-            fh.display(),
-            tc
-        );
+        let note = match pick_forge_toolchain(Some(fh)) {
+            Some(tc) if toolchain_has_forge_backend(&tc, Some(fh)) => {
+                format!("auto toolchain: {tc}")
+            }
+            Some(tc) => format!(
+                "toolchain {tc} has no Forge backend, so `tach release` compiles with LLVM; {}",
+                forge_backend_hint(Some(fh), Some(&tc))
+            ),
+            None => format!(
+                "no rustc with a Forge backend is installed, so `tach release` compiles with LLVM; {}",
+                forge_backend_hint(Some(fh), None)
+            ),
+        };
+        println!("           FORGE_HOME={} ({note})", fh.display());
     }
     print_tool("cargo  ", Some(&paths.cargo));
     if cfg!(target_os = "linux") {
@@ -594,18 +614,21 @@ target-dir = "/var/cache/cargo-target"
 [net]
 offline = false
 "#;
-        assert!(toml_has_build_target_dir(cfg));
+        assert_eq!(
+            linker::toml_build_target_dir(cfg).as_deref(),
+            Some("/var/cache/cargo-target")
+        );
 
         let other = r#"
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
 "#;
-        assert!(!toml_has_build_target_dir(other));
+        assert_eq!(linker::toml_build_target_dir(other), None);
 
         let commented = r#"
 [build]
 # target-dir = "/tmp/foo"
 "#;
-        assert!(!toml_has_build_target_dir(commented));
+        assert_eq!(linker::toml_build_target_dir(commented), None);
     }
 }

@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::cache::find_workspace_root;
 use crate::tools::find_tools_root_opt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,13 +112,32 @@ pub fn merge_linker_rustflags(existing: Option<&str>, addition: &str) -> Option<
     }
 }
 
-pub fn apply_fast_linker(cmd: &mut Command) {
-    let Some(linker) = detect_fast_linker() else {
-        return;
-    };
+/// Records the linker marker in a target directory once the command finishes,
+/// so a fresh target dir that did not exist before the first run still gets
+/// marked (and does not trigger a false rebuild warning on the second run).
+pub struct LinkerTargetMarker {
+    target: PathBuf,
+    linker: &'static str,
+    written: bool,
+}
+
+impl Drop for LinkerTargetMarker {
+    fn drop(&mut self) {
+        if !self.written && self.target.is_dir() {
+            let _ = fs::write(
+                self.target.join(".tach-linker"),
+                format!("{}\n", self.linker),
+            );
+        }
+    }
+}
+
+#[must_use]
+pub fn apply_fast_linker(cmd: &mut Command) -> Option<LinkerTargetMarker> {
+    let linker = detect_fast_linker()?;
     let existing = env::var("RUSTFLAGS").ok();
     if has_custom_linker_flags(existing.as_deref()) {
-        return;
+        return None;
     }
 
     let has_clang = find_on_path("clang").is_some();
@@ -127,16 +147,157 @@ pub fn apply_fast_linker(cmd: &mut Command) {
         None
     };
 
-    let Some(inj) = build_linker_injection(&linker, has_clang, wild_shim.as_deref()) else {
-        return;
-    };
+    let inj = build_linker_injection(&linker, has_clang, wild_shim.as_deref())?;
 
-    if let Some(merged) = merge_linker_rustflags(existing.as_deref(), &inj.rustflags_addition) {
-        cmd.env("RUSTFLAGS", merged);
-        if let Some(dir) = inj.extra_path_dir {
-            prepend_to_path(cmd, &dir);
+    let merged = merge_linker_rustflags(existing.as_deref(), &inj.rustflags_addition)?;
+    let guard = note_shared_target(cmd, linker.name);
+    cmd.env("RUSTFLAGS", merged);
+    if let Some(dir) = inj.extra_path_dir {
+        prepend_to_path(cmd, &dir);
+    }
+    guard
+}
+
+/// The fast linker rides on `RUSTFLAGS`, which cargo folds into every
+/// unit's fingerprint: a target directory with artifacts built without it
+/// is rebuilt whole, once, and again whole when the caller goes back to
+/// plain cargo. Say so the first time a directory sees a linker through
+/// `tach` (a marker beside the artifacts remembers), since nothing else
+/// announces a rebuild that is nobody's mistake.
+fn note_shared_target(cmd: &Command, linker: &'static str) -> Option<LinkerTargetMarker> {
+    let target = target_dir(cmd)?;
+    Some(note_target_dir(&target, linker))
+}
+
+fn note_target_dir(target: &Path, linker: &'static str) -> LinkerTargetMarker {
+    let has_artifacts = ["debug", "release"].iter().any(|d| target.join(d).is_dir());
+    let marker = target.join(".tach-linker");
+    let previous = fs::read_to_string(&marker).ok();
+    let matches = previous.as_deref().map(str::trim) == Some(linker);
+    if !matches && has_artifacts {
+        eprintln!(
+            "[tach] note: the {linker} linker rides on RUSTFLAGS, so {} is rebuilt whole once (and again if you go back to plain cargo on it); TACH_LINKER=default keeps cargo's linker",
+            target.display()
+        );
+    }
+    let written = if matches {
+        true
+    } else if target.is_dir() {
+        fs::write(&marker, format!("{linker}\n")).is_ok()
+    } else {
+        false
+    };
+    LinkerTargetMarker {
+        target: target.to_path_buf(),
+        linker,
+        written,
+    }
+}
+
+/// The target directory a cargo command will build into: `--target-dir`
+/// on the command line, else `CARGO_TARGET_DIR`, else `.cargo/config(.toml)`
+/// `build.target-dir`, else `<workspace>/target` when running cargo/forge
+/// directly (not `mbx`, which manages its own cache target dir).
+fn target_dir(cmd: &Command) -> Option<PathBuf> {
+    if let Some(p) = target_dir_from_args(cmd.get_args()) {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
         }
     }
+    if let Ok(p) = env::var("CARGO_TARGET_DIR")
+        && !p.trim().is_empty()
+    {
+        return Some(PathBuf::from(p.trim()));
+    }
+    let cwd = env::current_dir().ok()?;
+    if let Some(p) = cargo_config_target_dir(&cwd) {
+        return Some(p);
+    }
+    let prog = Path::new(cmd.get_program())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if prog == "mbx" {
+        return None;
+    }
+    let ws = find_workspace_root(&cwd);
+    if ws.join("Cargo.toml").is_file() {
+        return Some(ws.join("target"));
+    }
+    None
+}
+
+fn target_dir_from_args(args: std::process::CommandArgs<'_>) -> Option<String> {
+    let mut pending = false;
+    for a in args {
+        if pending {
+            return Some(a.to_string_lossy().to_string());
+        }
+        if a == "--" {
+            break;
+        }
+        if a == "--target-dir" {
+            pending = true;
+        } else if let Some(v) = a.to_str().and_then(|s| s.strip_prefix("--target-dir=")) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// Walk up from `start` looking for `.cargo/config(.toml)` with `[build] target-dir`.
+pub fn cargo_config_target_dir(start: &Path) -> Option<PathBuf> {
+    let mut cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    loop {
+        for rel in [".cargo/config.toml", ".cargo/config"] {
+            let p = cur.join(rel);
+            if let Ok(contents) = fs::read_to_string(&p)
+                && let Some(raw) = toml_build_target_dir(&contents)
+            {
+                let path = PathBuf::from(raw);
+                return Some(if path.is_absolute() {
+                    path
+                } else {
+                    cur.join(path)
+                });
+            }
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+pub fn toml_build_target_dir(contents: &str) -> Option<String> {
+    let mut in_build = false;
+    for raw_line in contents.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_build = line == "[build]";
+            continue;
+        }
+        if in_build
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim() == "target-dir"
+        {
+            let trimmed = val.trim();
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(trimmed)
+                .trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Apply fast linker flags directly to a `clang`/`gcc` invocation (`tach build` on C/C++).
@@ -255,6 +416,57 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_target_dir_on_the_command_line() {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["test", "--locked", "--target-dir", "/tmp/t", "-p", "x"]);
+        assert_eq!(
+            target_dir_from_args(cmd.get_args()).as_deref(),
+            Some("/tmp/t")
+        );
+        let mut cmd = Command::new("cargo");
+        cmd.args(["build", "--target-dir=/tmp/u"]);
+        assert_eq!(
+            target_dir_from_args(cmd.get_args()).as_deref(),
+            Some("/tmp/u")
+        );
+        let mut cmd = Command::new("cargo");
+        cmd.args(["check", "--locked"]);
+        assert_eq!(target_dir_from_args(cmd.get_args()), None);
+        // Arguments after `--` belong to the test/binary, not cargo.
+        let mut cmd = Command::new("cargo");
+        cmd.args(["test", "--", "--target-dir", "/tmp/not-cargo"]);
+        assert_eq!(target_dir_from_args(cmd.get_args()), None);
+    }
+
+    #[test]
+    fn fresh_target_dir_gets_marked_after_creation() {
+        let dir = std::env::temp_dir().join(format!("tach-linker-mark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("target");
+
+        // Run 1: target dir does not exist yet; guard does not mkdir it,
+        // then writes the marker on drop once cargo creates it.
+        {
+            let _guard = note_target_dir(&target, "wild");
+            assert!(!target.exists());
+            fs::create_dir_all(target.join("debug")).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(target.join(".tach-linker")).unwrap().trim(),
+            "wild"
+        );
+
+        // If cargo never creates the target dir (e.g., `cargo metadata`), drop leaves it absent.
+        let unused = dir.join("unused");
+        {
+            let _guard = note_target_dir(&unused, "wild");
+        }
+        assert!(!unused.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn builds_wild_flags_for_clang_and_gcc() {
