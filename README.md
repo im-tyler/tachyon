@@ -52,7 +52,7 @@ tach bench <subcmd>      # Time any subcommand
 ### Cross-Platform Fast Linkers
 
 - **macOS (Apple Silicon):** Uses Apple's fast native `ld-prime` (~0.7 s on a 387k-line crate).
-- **Linux (`x86_64` / `aarch64`):** `tach update rust` pulls both **[Wild](https://github.com/wild-linker/wild)** and **[mold](https://github.com/rui314/mold)**. `tach` automatically injects `-C link-arg=-fuse-ld=wild` (preferred for Rust), falling back to `mold`, then `lld`, without overriding custom `RUSTFLAGS`. Override anytime via `TACH_LINKER=wild|mold|lld|default`.
+- **Linux (`x86_64` / `aarch64`):** `tach update rust` pulls both **[Wild](https://github.com/wild-linker/wild)** and **[mold](https://github.com/rui314/mold)**. `tach` automatically injects Wild (via `-C linker=clang -C link-arg=--ld-path=<wild>` when `clang` is present, or a GCC-compatible `-B<shim-dir>` with `ld -> wild`), falling back to `mold` (`-fuse-ld=mold`), then `lld`, without overriding custom `RUSTFLAGS`. Override anytime via `TACH_LINKER=wild|mold|lld|default`.
 
 ---
 
@@ -103,6 +103,7 @@ Tachyon stands on the shoulders of these open-source projects — all credit for
 - `TACH_BLAZE`, `TACH_MBX`, `TACH_FORGE`, `TACH_FTL_TS`, `TACH_FTLC`, `TACH_TSGO`, `TACH_BUN`, `TACH_TSC` — explicit binary paths
 - `TACH_LINKER=wild|mold|lld|default` — override automatic linker selection
 - `TACH_NO_FALLBACK=1` — disable automatic fallback on `Blaze`, `ftl-ts`, and `ftlc`
+- `TACH_MBX_ALWAYS=1` — force `mbx` even when `CARGO_TARGET_DIR` / `.cargo/config.toml` `target-dir` is set
 - `CARGO_PROFILE_DEV_DEBUG` — overrides `tach build`'s default `line-tables-only`
 
 ## License

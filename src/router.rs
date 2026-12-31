@@ -35,15 +35,48 @@ pub fn has_cargo_only_check_flags(args: &[String]) -> bool {
 }
 
 /// Returns true if Blaze's stderr/stdout indicates an unsupported Blaze feature
-/// (C build-script flag, unsupported Cargo env var, etc.) rather than a genuine
-/// Rust compile error in user code.
+/// (C build-script flag, unsupported Cargo env var, or errors occurring solely
+/// inside external Cargo registry/git dependencies) rather than a genuine Rust
+/// compile error in user code.
 pub fn is_blaze_unsupported_error(output: &str) -> bool {
-    output.contains("not checked:")
+    if output.contains("not checked:")
         || output.contains("not fetched:")
         || output.contains("UnsupportedNativeFlag")
         || output.contains("blaze does not support this yet")
         || output.contains("build script, which was refused")
         || output.contains("is not checked in full:")
+    {
+        return true;
+    }
+
+    has_only_external_dep_diagnostics(output)
+}
+
+/// Returns true if `output` reports diagnostic locations (`--> <path>`) and every
+/// single one points inside an external Cargo registry/git dependency rather than
+/// local workspace source files.
+fn has_only_external_dep_diagnostics(output: &str) -> bool {
+    let mut saw_location = false;
+    for line in output.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("-->") else {
+            continue;
+        };
+        let loc = rest.trim();
+        if loc.is_empty() {
+            continue;
+        }
+        saw_location = true;
+        let is_external = loc.contains("/.cargo/registry/")
+            || loc.contains("\\.cargo\\registry\\")
+            || loc.contains("/cargo/registry/src/")
+            || loc.contains("/.cargo/git/checkouts/")
+            || loc.contains("\\.cargo\\git\\checkouts\\");
+        if !is_external {
+            return false;
+        }
+    }
+    saw_location
 }
 
 /// Returns true if the user already passed a `--power` flag to Forge.
@@ -78,6 +111,12 @@ mod tests {
 
         let real_err = "error[E0308]: mismatched types\n  --> src/lib.rs:10:5";
         assert!(!is_blaze_unsupported_error(real_err));
+
+        let dep_only_err = "error[E0433]: failed to resolve\n  --> /home/tyler/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wasmtime-48.0.9/src/lib.rs:42:5";
+        assert!(is_blaze_unsupported_error(dep_only_err));
+
+        let mixed_err = "error[E0308]: mismatched types\n  --> src/main.rs:12:5\n  --> /home/tyler/.cargo/registry/src/index.crates.io/foo-1.0.0/src/lib.rs:9:1";
+        assert!(!is_blaze_unsupported_error(mixed_err));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use crate::detect::{has_cpp_source_args, is_cpp_file_arg};
-use crate::linker::detect_fast_linker;
+use crate::linker::apply_fast_linker_cc;
 use crate::tools::ToolPaths;
 
 /// Fast C/C++ check:
@@ -142,9 +142,7 @@ fn run_sys_compile(paths: &ToolPaths, args: &[String], release: bool) -> ExitCod
     if release && !args.iter().any(|a| a.starts_with("-O")) {
         cmd.arg("-O2");
     }
-    if let Some(linker) = detect_fast_linker() {
-        cmd.arg(format!("-fuse-ld={}", linker.name));
-    }
+    apply_fast_linker_cc(&mut cmd, &compiler);
     cmd.args(args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())

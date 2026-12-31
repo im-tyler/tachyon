@@ -11,6 +11,12 @@ pub struct FastLinker {
     pub path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkerInjection {
+    pub rustflags_addition: String,
+    pub extra_path_dir: Option<PathBuf>,
+}
+
 /// On Linux, detect `wild` (preferred for Rust), `mold` (battle-tested fallback),
 /// or `lld`, checking `TACH_LINKER`, `.tools/`, and `PATH`.
 /// On macOS, Apple's `ld-prime` is already fast (~0.7s on Nucleus), so returns None
@@ -38,16 +44,68 @@ pub fn detect_fast_linker() -> Option<FastLinker> {
     None
 }
 
-/// Merge `-C link-arg=-fuse-ld=<linker>` into `RUSTFLAGS` unless the user already
-/// configured a custom linker (`-fuse-ld=` or `-C linker=`).
-pub fn merge_linker_rustflags(existing: Option<&str>, linker_name: &str) -> Option<String> {
+/// Returns true if `RUSTFLAGS` already configures a custom linker.
+pub fn has_custom_linker_flags(existing: Option<&str>) -> bool {
     let cur = existing.unwrap_or("").trim();
-    if cur.contains("-fuse-ld=") || cur.contains("linker=") {
+    cur.contains("-fuse-ld=")
+        || cur.contains("linker=")
+        || cur.contains("--ld-path=")
+        || cur.contains("-C link-arg=-B")
+        || cur.contains("-Clink-arg=-B")
+}
+
+/// Build the `RUSTFLAGS` fragment for a detected fast linker.
+///
+/// GCC < 16 rejects `-fuse-ld=wild`, so Wild is invoked via:
+/// - `-C linker=clang -C link-arg=--ld-path=<wild>` when `clang` is available, or
+/// - `-C link-arg=-B<shim_dir>` (a directory containing `ld -> <wild>`) for GCC.
+pub fn build_linker_injection(
+    linker: &FastLinker,
+    has_clang: bool,
+    wild_shim_dir: Option<&Path>,
+) -> Option<LinkerInjection> {
+    if linker.name == "wild" {
+        if has_clang {
+            let path_str = linker.path.to_string_lossy();
+            let (ld_arg, extra_dir) = if path_str.contains(char::is_whitespace) {
+                (
+                    "--ld-path=wild".to_string(),
+                    linker.path.parent().map(Path::to_path_buf),
+                )
+            } else {
+                (format!("--ld-path={path_str}"), None)
+            };
+            return Some(LinkerInjection {
+                rustflags_addition: format!("-C linker=clang -C link-arg={ld_arg}"),
+                extra_path_dir: extra_dir,
+            });
+        }
+
+        let shim = wild_shim_dir?;
+        let shim_str = shim.to_string_lossy();
+        if shim_str.contains(char::is_whitespace) {
+            return None;
+        }
+        return Some(LinkerInjection {
+            rustflags_addition: format!("-C link-arg=-B{shim_str}"),
+            extra_path_dir: None,
+        });
+    }
+
+    Some(LinkerInjection {
+        rustflags_addition: format!("-C link-arg=-fuse-ld={}", linker.name),
+        extra_path_dir: linker.path.parent().map(Path::to_path_buf),
+    })
+}
+
+/// Merge a linker `RUSTFLAGS` addition without clobbering user linker settings.
+pub fn merge_linker_rustflags(existing: Option<&str>, addition: &str) -> Option<String> {
+    if has_custom_linker_flags(existing) {
         return None;
     }
-    let addition = format!("-C link-arg=-fuse-ld={linker_name}");
+    let cur = existing.unwrap_or("").trim();
     if cur.is_empty() {
-        Some(addition)
+        Some(addition.to_string())
     } else {
         Some(format!("{cur} {addition}"))
     }
@@ -58,19 +116,100 @@ pub fn apply_fast_linker(cmd: &mut Command) {
         return;
     };
     let existing = env::var("RUSTFLAGS").ok();
-    if let Some(merged) = merge_linker_rustflags(existing.as_deref(), linker.name) {
+    if has_custom_linker_flags(existing.as_deref()) {
+        return;
+    }
+
+    let has_clang = find_on_path("clang").is_some();
+    let wild_shim = if linker.name == "wild" && !has_clang {
+        ensure_wild_ld_shim(&linker.path)
+    } else {
+        None
+    };
+
+    let Some(inj) = build_linker_injection(&linker, has_clang, wild_shim.as_deref()) else {
+        return;
+    };
+
+    if let Some(merged) = merge_linker_rustflags(existing.as_deref(), &inj.rustflags_addition) {
         cmd.env("RUSTFLAGS", merged);
-        // Ensure bundled linkers in `.tools/` are discoverable by cc/clang's `-fuse-ld=`
-        if let Some(dir) = linker.path.parent() {
-            let mut paths = vec![dir.to_path_buf()];
-            if let Some(cur_path) = env::var_os("PATH") {
-                paths.extend(env::split_paths(&cur_path));
-            }
-            if let Ok(joined) = env::join_paths(paths) {
-                cmd.env("PATH", joined);
-            }
+        if let Some(dir) = inj.extra_path_dir {
+            prepend_to_path(cmd, &dir);
         }
     }
+}
+
+/// Apply fast linker flags directly to a `clang`/`gcc` invocation (`tach build` on C/C++).
+pub fn apply_fast_linker_cc(cmd: &mut Command, compiler: &Path) {
+    let Some(linker) = detect_fast_linker() else {
+        return;
+    };
+
+    let comp_name = compiler
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_clang = comp_name.contains("clang");
+
+    if linker.name == "wild" {
+        if is_clang {
+            cmd.arg(format!("--ld-path={}", linker.path.display()));
+        } else if let Some(shim) = ensure_wild_ld_shim(&linker.path) {
+            cmd.arg(format!("-B{}", shim.display()));
+        }
+        return;
+    }
+
+    cmd.arg(format!("-fuse-ld={}", linker.name));
+    if let Some(dir) = linker.path.parent() {
+        prepend_to_path(cmd, dir);
+    }
+}
+
+fn prepend_to_path(cmd: &mut Command, dir: &Path) {
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(cur_path) = env::var_os("PATH") {
+        paths.extend(env::split_paths(&cur_path));
+    }
+    if let Ok(joined) = env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+}
+
+/// Create (or refresh) a directory containing `ld -> <wild_path>` so GCC can
+/// invoke Wild via `-B<dir>` without needing GCC 16+'s `-fuse-ld=wild`.
+#[cfg(unix)]
+fn ensure_wild_ld_shim(wild_path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::symlink;
+
+    let base = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(env::temp_dir);
+
+    let mut shim_dir = base.join("tach").join("wild-ld");
+    if shim_dir.to_string_lossy().contains(char::is_whitespace) {
+        shim_dir = env::temp_dir().join("tach-wild-ld");
+    }
+
+    fs::create_dir_all(&shim_dir).ok()?;
+    let target = wild_path
+        .canonicalize()
+        .unwrap_or_else(|_| wild_path.to_path_buf());
+    let link = shim_dir.join("ld");
+
+    if fs::read_link(&link).ok().as_deref() != Some(target.as_path()) {
+        let _ = fs::remove_file(&link);
+        symlink(&target, &link).ok()?;
+    }
+
+    Some(shim_dir)
+}
+
+#[cfg(not(unix))]
+fn ensure_wild_ld_shim(_wild_path: &Path) -> Option<PathBuf> {
+    None
 }
 
 fn find_linker_binary(name: &str, tools_root: Option<&Path>) -> Option<PathBuf> {
@@ -118,21 +257,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn builds_wild_flags_for_clang_and_gcc() {
+        let wild = FastLinker {
+            name: "wild",
+            path: PathBuf::from("/opt/tools/wild/wild"),
+        };
+
+        let with_clang = build_linker_injection(&wild, true, None).unwrap();
+        assert_eq!(
+            with_clang.rustflags_addition,
+            "-C linker=clang -C link-arg=--ld-path=/opt/tools/wild/wild"
+        );
+        assert_eq!(with_clang.extra_path_dir, None);
+
+        let with_gcc =
+            build_linker_injection(&wild, false, Some(Path::new("/tmp/tach-wild-ld"))).unwrap();
+        assert_eq!(
+            with_gcc.rustflags_addition,
+            "-C link-arg=-B/tmp/tach-wild-ld"
+        );
+        assert_eq!(with_gcc.extra_path_dir, None);
+    }
+
+    #[test]
+    fn builds_mold_flags_with_fuse_ld() {
+        let mold = FastLinker {
+            name: "mold",
+            path: PathBuf::from("/opt/mold/bin/mold"),
+        };
+        let inj = build_linker_injection(&mold, false, None).unwrap();
+        assert_eq!(inj.rustflags_addition, "-C link-arg=-fuse-ld=mold");
+        assert_eq!(inj.extra_path_dir, Some(PathBuf::from("/opt/mold/bin")));
+    }
+
+    #[test]
     fn merges_rustflags_without_clobbering_custom_linker() {
         assert_eq!(
-            merge_linker_rustflags(None, "wild").as_deref(),
-            Some("-C link-arg=-fuse-ld=wild")
+            merge_linker_rustflags(None, "-C link-arg=-fuse-ld=mold").as_deref(),
+            Some("-C link-arg=-fuse-ld=mold")
         );
         assert_eq!(
-            merge_linker_rustflags(Some("-C target-cpu=native"), "mold").as_deref(),
+            merge_linker_rustflags(Some("-C target-cpu=native"), "-C link-arg=-fuse-ld=mold")
+                .as_deref(),
             Some("-C target-cpu=native -C link-arg=-fuse-ld=mold")
         );
         assert_eq!(
-            merge_linker_rustflags(Some("-C link-arg=-fuse-ld=lld"), "wild"),
+            merge_linker_rustflags(Some("-C link-arg=-fuse-ld=lld"), "-C link-arg=-fuse-ld=mold"),
             None
         );
         assert_eq!(
-            merge_linker_rustflags(Some("-C linker=clang"), "wild"),
+            merge_linker_rustflags(
+                Some("-C linker=clang -C link-arg=--ld-path=wild"),
+                "-C link-arg=-fuse-ld=mold"
+            ),
+            None
+        );
+        assert_eq!(
+            merge_linker_rustflags(Some("-C link-arg=-B/tmp/ld"), "-C link-arg=-fuse-ld=mold"),
             None
         );
     }

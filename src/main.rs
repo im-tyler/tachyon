@@ -341,9 +341,15 @@ fn run_mbx_or_cargo(
     fast_debug: bool,
 ) -> ExitCode {
     let t0 = Instant::now();
-    let (bin, label): (&Path, &str) = match &paths.mbx {
-        Some(mbx) => (mbx.as_path(), "mbx"),
-        None => (paths.cargo.as_path(), "cargo"),
+    let force_mbx = env::var("TACH_MBX_ALWAYS").as_deref() == Ok("1");
+    let custom_target_dir = !force_mbx && has_custom_target_dir(args);
+    let (bin, label): (&Path, &str) = match (&paths.mbx, custom_target_dir) {
+        (Some(_), true) => {
+            eprintln!("[tach] custom target-dir configured -> cargo (skipping mbx)");
+            (paths.cargo.as_path(), "cargo")
+        }
+        (Some(mbx), false) => (mbx.as_path(), "mbx"),
+        (None, _) => (paths.cargo.as_path(), "cargo"),
     };
     let mut cmd = Command::new(bin);
     cmd.args(args)
@@ -366,6 +372,66 @@ fn run_mbx_or_cargo(
             }
         }
     }
+}
+
+/// Returns true if the caller or workspace explicitly manages its own Cargo target
+/// directory (`CARGO_TARGET_DIR`, `--target-dir`, or `.cargo/config(.toml)` `target-dir`),
+/// so `tach` avoids letting `mbx` create a second competing target dir inside the checkout.
+fn has_custom_target_dir(args: &[String]) -> bool {
+    if env::var("CARGO_TARGET_DIR")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if args
+        .iter()
+        .any(|a| a == "--target-dir" || a.starts_with("--target-dir="))
+    {
+        return true;
+    }
+    let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    cargo_config_sets_target_dir(&cwd)
+}
+
+fn cargo_config_sets_target_dir(start: &Path) -> bool {
+    let mut cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    loop {
+        for rel in [".cargo/config.toml", ".cargo/config"] {
+            let p = cur.join(rel);
+            if let Ok(contents) = std::fs::read_to_string(&p)
+                && toml_has_build_target_dir(&contents)
+            {
+                return true;
+            }
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    false
+}
+
+fn toml_has_build_target_dir(contents: &str) -> bool {
+    let mut in_build = false;
+    for raw_line in contents.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_build = line == "[build]";
+            continue;
+        }
+        if in_build
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim() == "target-dir"
+            && !val.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn finish_status(
@@ -512,4 +578,34 @@ fn run_setup() -> ExitCode {
         None => println!("   mbx setup --yes"),
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_build_target_dir_in_cargo_config() {
+        let cfg = r#"
+[build]
+# shared cache
+target-dir = "/var/cache/cargo-target"
+
+[net]
+offline = false
+"#;
+        assert!(toml_has_build_target_dir(cfg));
+
+        let other = r#"
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+"#;
+        assert!(!toml_has_build_target_dir(other));
+
+        let commented = r#"
+[build]
+# target-dir = "/tmp/foo"
+"#;
+        assert!(!toml_has_build_target_dir(commented));
+    }
 }
