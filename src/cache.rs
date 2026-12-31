@@ -23,27 +23,52 @@ pub fn find_workspace_root(start: &Path) -> PathBuf {
 }
 
 fn cache_file_path(tool: &str) -> Option<PathBuf> {
-    let base = env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("tach").join(format!("{tool}-skip.txt")))
+    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("tach").join(format!("{tool}-skip.txt")));
+    }
+    #[cfg(windows)]
+    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(local).join("tach").join(format!("{tool}-skip.txt")));
+    }
+    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".cache")
+            .join("tach")
+            .join(format!("{tool}-skip.txt")),
+    )
 }
 
 /// The directory a workspace's skip entries are keyed by: its git common
-/// directory when it is in a repository, so every worktree of one
-/// repository shares what Blaze made of it (a fresh worktree does not
-/// pay Blaze's attempt again); else its own path.
+/// directory (plus the workspace's relative path inside the repository, if any)
+/// when it is in a repository, so every worktree of one repository shares what
+/// Blaze made of a workspace (a fresh worktree does not pay Blaze's attempt
+/// again) without colliding separate subprojects in a monorepo; else its own path.
 pub fn identity_root(root: &Path) -> PathBuf {
     let out = Command::new("git")
         .current_dir(root)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--show-prefix",
+        ])
         .output();
     if let Ok(o) = &out
         && o.status.success()
     {
-        let common = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        if !common.is_empty() {
-            return PathBuf::from(common);
+        let stdout = String::from_utf8_lossy(&o.stdout);
+        let mut lines = stdout.lines();
+        if let Some(common) = lines.next().map(str::trim).filter(|s| !s.is_empty()) {
+            let mut id = PathBuf::from(common);
+            if let Some(prefix) = lines
+                .next()
+                .map(|s| s.trim().trim_end_matches('/'))
+                .filter(|s| !s.is_empty())
+            {
+                id.push(prefix);
+            }
+            return id;
         }
     }
     root.to_path_buf()
@@ -71,12 +96,13 @@ pub fn record_skip(tool: &str, root: &Path, version: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let key = make_skip_key(root, version);
+    let id = identity_root(root);
+    let prefix = format!("{}|", id.display());
+    let key = format!("{prefix}{}", version.trim());
     let existing = fs::read_to_string(&path).unwrap_or_default();
     if existing.lines().any(|l| l.trim() == key) {
         return;
     }
-    let prefix = format!("{}|", identity_root(root).display());
     let mut lines: Vec<String> = existing
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with(&prefix))
@@ -130,25 +156,62 @@ mod tests {
     #[test]
     fn worktrees_of_one_repository_share_a_skip() {
         let dir = std::env::temp_dir().join(format!("tach-skips-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let main = dir.join("main");
         let other = dir.join("other");
-        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(main.join("sub-a")).unwrap();
+        std::fs::create_dir_all(main.join("sub-b")).unwrap();
         let git = |args: &[&str], cwd: &Path| {
             Command::new("git").current_dir(cwd).args(args).output().unwrap()
         };
         assert!(git(&["init", "-q"], &main).status.success());
         std::fs::write(main.join("Cargo.toml"), "[package]\nname=\"a\"\n").unwrap();
-        git(&["add", "."], &main);
-        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c"], &main);
-        assert!(git(&["worktree", "add", "-q", other.to_str().unwrap(), "-b", "w"], &main)
+        std::fs::write(main.join("sub-a/Cargo.toml"), "[package]\nname=\"sa\"\n").unwrap();
+        std::fs::write(main.join("sub-b/Cargo.toml"), "[package]\nname=\"sb\"\n").unwrap();
+        assert!(git(&["add", "."], &main).status.success());
+        assert!(
+            git(
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "c",
+                ],
+                &main,
+            )
             .status
-            .success());
+            .success()
+        );
+        assert!(
+            git(&["worktree", "add", "-q", other.to_str().unwrap(), "-b", "w"], &main)
+                .status
+                .success()
+        );
         let key_main = make_skip_key(&main, "blaze 1");
         let key_other = make_skip_key(&other, "blaze 1");
         assert_eq!(key_main, key_other, "one repository, one key");
-        assert!(
-            key_main.starts_with(&format!("{}|", main.join(".git").display())),
+        let (key_root, key_ver) = key_main.split_once('|').unwrap();
+        assert_eq!(key_ver, "blaze 1");
+        assert_eq!(
+            Path::new(key_root).canonicalize().unwrap(),
+            main.join(".git").canonicalize().unwrap(),
             "{key_main}"
+        );
+
+        // Distinct subprojects in a monorepo share across worktrees without colliding.
+        assert_eq!(
+            make_skip_key(&main.join("sub-a"), "blaze 1"),
+            make_skip_key(&other.join("sub-a"), "blaze 1"),
+        );
+        assert_ne!(
+            make_skip_key(&main.join("sub-a"), "blaze 1"),
+            make_skip_key(&main.join("sub-b"), "blaze 1"),
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

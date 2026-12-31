@@ -193,15 +193,11 @@ pub fn pick_forge_toolchain(forge_home: Option<&Path>) -> Option<String> {
     }
 
     let installed = list_rustup_toolchains();
-    for candidate in forge_toolchains(forge_home) {
-        if installed
+    forge_toolchains(forge_home).into_iter().find(|candidate| {
+        installed
             .iter()
-            .any(|i| i == &candidate || i.starts_with(&format!("{candidate}-")))
-        {
-            return Some(candidate);
-        }
-    }
-    None
+            .any(|i| i == candidate || i.starts_with(&format!("{candidate}-")))
+    })
 }
 
 /// True when a toolchain is one Forge has a backend for (by name: a
@@ -263,14 +259,19 @@ fn extract_quoted_versions(line: &str) -> Vec<String> {
     }
     line.split('"')
         .map(str::trim)
-        .filter(|part| {
-            part.starts_with("1.") || part.starts_with("nightly-")
-        })
-        .filter(|part| {
-            part.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-')
-        })
+        .filter(|part| is_toolchain_version(part))
         .map(str::to_string)
         .collect()
+}
+
+fn is_toolchain_version(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix("1.") {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+    } else if let Some(rest) = s.strip_prefix("nightly-") {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '-')
+    } else {
+        false
+    }
 }
 
 
@@ -324,6 +325,11 @@ pub fn find_tools_root_opt() -> Option<PathBuf> {
 
 /// Where `tach update` installs when nothing stands yet.
 pub fn find_tools_root_or_default() -> PathBuf {
+    if let Ok(p) = env::var("TACH_TOOLS_DIR")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p.trim());
+    }
     if let Some(root) = find_tools_root() {
         return root;
     }
@@ -337,8 +343,10 @@ pub fn find_tools_root_or_default() -> PathBuf {
 /// --git` and the like put them); and last the tools of the checkout
 /// `tach` was compiled in, when it was compiled in one.
 fn find_tools_root() -> Option<PathBuf> {
-    if let Ok(p) = env::var("TACH_TOOLS_DIR") {
-        let root = PathBuf::from(p);
+    if let Ok(p) = env::var("TACH_TOOLS_DIR")
+        && !p.trim().is_empty()
+    {
+        let root = PathBuf::from(p.trim());
         if root.is_dir() {
             return Some(root);
         }
@@ -368,9 +376,15 @@ fn find_tools_root() -> Option<PathBuf> {
 }
 
 /// The user's tools directory: `$XDG_DATA_HOME/tachyon/tools`, else
-/// `~/.local/share/tachyon/tools`.
+/// `%LOCALAPPDATA%/tachyon/tools` on Windows or `~/.local/share/tachyon/tools`.
 pub fn user_tools_root() -> PathBuf {
     if let Ok(d) = env::var("XDG_DATA_HOME")
+        && !d.trim().is_empty()
+    {
+        return PathBuf::from(d.trim()).join("tachyon").join("tools");
+    }
+    #[cfg(windows)]
+    if let Ok(d) = env::var("LOCALAPPDATA")
         && !d.trim().is_empty()
     {
         return PathBuf::from(d.trim()).join("tachyon").join("tools");
@@ -385,15 +399,18 @@ fn compiled_checkout_tools() -> Option<PathBuf> {
 }
 
 /// That directory for a given manifest directory: `None` when the
-/// manifest is one of cargo's own source checkouts (the registry, or
+/// manifest is one of cargo's own source checkouts (`registry/src` or
 /// `git/checkouts`: what `cargo install --git` or `--registry` builds
 /// from), where tools would be lost with the source.
 fn compiled_checkout_tools_in(manifest: &Path) -> Option<PathBuf> {
-    let is_cargo_source = |c: std::path::Component| {
-        let s = c.as_os_str().to_string_lossy();
-        s == "registry" || s == "checkouts"
-    };
-    if manifest.components().any(is_cargo_source) {
+    let parts: Vec<String> = manifest
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let is_cargo_source = parts.windows(2).any(|w| {
+        (w[0] == "registry" && w[1] == "src") || (w[0] == "git" && w[1] == "checkouts")
+    });
+    if is_cargo_source {
         return None;
     }
     Some(manifest.join(".tools"))
@@ -415,7 +432,9 @@ fn find_named_child(dir: &Path, binary: &str) -> Option<PathBuf> {
 }
 
 fn home_join(rel: &str) -> Option<PathBuf> {
-    env::var_os("HOME").map(|h| PathBuf::from(h).join(rel))
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(|h| PathBuf::from(h).join(rel))
 }
 
 fn find_in_path(binary: &str) -> Option<PathBuf> {
@@ -478,16 +497,21 @@ mod tests {
             ]))),
             None
         );
-        // A source checkout keeps its tools beside it.
+        // A source checkout keeps its tools beside it (even under a user folder named `checkouts`).
         assert_eq!(
             compiled_checkout_tools_in(Path::new(&s(&["/home/t", "Workspace", "tachyon"]))),
             Some(PathBuf::from(s(&["/home/t", "Workspace", "tachyon", ".tools"])))
+        );
+        assert_eq!(
+            compiled_checkout_tools_in(Path::new(&s(&["/home/t", "checkouts", "tachyon"]))),
+            Some(PathBuf::from(s(&["/home/t", "checkouts", "tachyon", ".tools"])))
         );
     }
 
     #[test]
     fn backends_come_from_the_backend_dir_newest_first() {
         let dir = std::env::temp_dir().join(format!("tach-backends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let home = dir.join("forge");
         for b in ["1.99.1", "nightly-2026-11-13", "1.100.1", "1.100.0"] {
             std::fs::create_dir_all(home.join("backend").join(b)).unwrap();
@@ -495,7 +519,7 @@ mod tests {
         std::fs::write(home.join("backend").join("README.txt"), "not a backend").unwrap();
         std::fs::write(
             home.join("manifest.json"),
-            "{\"rustc_toolchain\": \"1.101.0\", \"rustc_toolchains\": [\"1.101.0\", \"1.100.1\"]}",
+            "{\"rustc_toolchain\": \"1.101.0\", \"rustc_toolchains\": [\"1.101.0\", \"1.100.1\", \"nightly-2026-12-01\"]}",
         )
         .unwrap();
         let strings = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
@@ -503,10 +527,17 @@ mod tests {
             forge_backends(Some(&home)),
             strings(&["1.100.1", "1.100.0", "1.99.1", "nightly-2026-11-13"])
         );
-        // The manifest's build toolchain follows the backends, once.
+        // The manifest's build toolchains follow the backends, once, including nightly.
         assert_eq!(
             forge_toolchains(Some(&home)),
-            strings(&["1.100.1", "1.100.0", "1.99.1", "nightly-2026-11-13", "1.101.0"])
+            strings(&[
+                "1.100.1",
+                "1.100.0",
+                "1.99.1",
+                "nightly-2026-11-13",
+                "1.101.0",
+                "nightly-2026-12-01",
+            ])
         );
         assert!(toolchain_has_forge_backend(
             "1.100.1-x86_64-unknown-linux-gnu",
