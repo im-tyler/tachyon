@@ -275,6 +275,14 @@ fn is_toolchain_version(s: &str) -> bool {
 }
 
 
+pub fn has_rustup() -> bool {
+    Command::new("rustup")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 pub fn list_rustup_toolchains() -> Vec<String> {
     let out = match Command::new("rustup").args(["toolchain", "list"]).output() {
         Ok(o) if o.status.success() => o.stdout,

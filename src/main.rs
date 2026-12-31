@@ -84,7 +84,7 @@ USAGE:
   tach release [ARGS...]               Fast optimized  (Rust: Forge zero-LLVM | TS: tsgo/tsc | C/C++: mbx exec)
   tach ship [ARGS...]                  Verified ship   (Rust: cargo+LLVM | TS: tsgo/tsc | C/C++: clang/gcc)
   tach bench <SUBCMD> [ARGS...]        Run any subcommand and print wall time
-  tach update [all|rust|ts|cpp] [--latest]  Install pinned SHA-256-verified tools (--latest for upstream HEAD)
+  tach update [all|rust|ts|cpp] [--latest] [--no-toolchain]  Install pinned SHA-256-verified tools (and Forge's minimal rustup toolchain)
   tach doctor                          Inspect detected tools, linkers, skip-cache, and disk
   tach setup                           Print global install & mbx setup steps
 
@@ -92,6 +92,7 @@ GLOBAL FLAGS & ENV:
   --lang rust|ts|cpp (or TACH_LANG)    Override project language auto-detection
   TACH_LINKER=wild|mold|lld|default    Override fast linker injection (auto wild->mold->lld on Linux)
   TACH_NO_FALLBACK=1                   Disable automatic Blaze / ftl-ts / ftlc fallback
+  TACH_NO_RUSTUP=1                     Skip automatic rustup toolchain install in `tach update`
   TACH_BLAZE, TACH_MBX, TACH_FORGE, TACH_FTL_TS, TACH_FTLC   Explicit binary paths"
     );
 }
@@ -373,12 +374,12 @@ fn forge_backend_hint(forge_home: Option<&Path>, chosen: Option<&str>) -> String
                 .unwrap_or(false);
             if env_forced && let Some(tc) = chosen {
                 format!(
-                    "RUSTUP_TOOLCHAIN={tc} overrides auto-selection (Forge backends: {}); unset it or install {newest}",
+                    "RUSTUP_TOOLCHAIN={tc} overrides auto-selection (Forge backends: {}); unset it or run `rustup toolchain install {newest} --profile minimal`",
                     backends.join(", ")
                 )
             } else {
                 format!(
-                    "no installed rustc has a Forge backend ({}); `rustup toolchain install {newest}` gives it",
+                    "no installed rustc has a Forge backend ({}); `rustup toolchain install {newest} --profile minimal` gives it",
                     backends.join(", ")
                 )
             }

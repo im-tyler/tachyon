@@ -1,16 +1,27 @@
 use std::collections::HashMap;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use crate::pins::{ToolPin, lookup_pin};
 use crate::sha256::{is_valid_sha256_hex, verify_file};
-use crate::tools::find_tools_root_or_default;
+use crate::tools::{
+    find_tools_root_or_default, forge_backends, has_rustup, list_rustup_toolchains,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UpdateArgs {
     scope: String,
     latest: bool,
+    no_toolchain: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ForgeToolchainAction {
+    NoBackends,
+    AlreadyInstalled(String),
+    Install(String),
 }
 
 #[derive(Debug, Clone)]
@@ -49,10 +60,12 @@ fn ftl_platform_suffix() -> Option<&'static str> {
 fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
     let mut scope: Option<String> = None;
     let mut latest = false;
+    let mut no_toolchain = false;
 
     for arg in args {
         match arg.as_str() {
             "--latest" => latest = true,
+            "--no-toolchain" => no_toolchain = true,
             a if a.starts_with('-') => {
                 return Err(format!("unknown flag `{a}`"));
             }
@@ -73,7 +86,11 @@ fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
         return Err(format!("unknown scope `{scope}`"));
     }
 
-    Ok(UpdateArgs { scope, latest })
+    Ok(UpdateArgs {
+        scope,
+        latest,
+        no_toolchain,
+    })
 }
 
 pub fn run_update(args: &[String]) -> ExitCode {
@@ -81,7 +98,7 @@ pub fn run_update(args: &[String]) -> ExitCode {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("[tach update] {msg}");
-            eprintln!("usage: tach update [all|rust|ts|cpp] [--latest]");
+            eprintln!("usage: tach update [all|rust|ts|cpp] [--latest] [--no-toolchain]");
             return ExitCode::from(2);
         }
     };
@@ -120,14 +137,19 @@ pub fn run_update(args: &[String]) -> ExitCode {
                 parsed.latest,
                 &mut release_cache,
             );
-            ok &= update_tarball(
+            let forge_dir = tools_root.join("forge");
+            let forge_ok = update_tarball(
                 "forge",
                 "0xtlt/forge",
                 &format!("forge-{{TAG}}-{triple}.tar.gz"),
-                &tools_root.join("forge"),
+                &forge_dir,
                 parsed.latest,
                 &mut release_cache,
             );
+            ok &= forge_ok;
+            if forge_ok {
+                ok &= ensure_forge_toolchain(&forge_dir, parsed.no_toolchain);
+            }
             ok &= update_tarball(
                 "blaze",
                 "indexable-inc/blaze",
@@ -167,20 +189,14 @@ pub fn run_update(args: &[String]) -> ExitCode {
         if let Some(suffix) = ftl_platform_suffix() {
             let ftl_dir = tools_root.join("ftlc");
             if do_ts {
-                if suffix == "x64-windows" {
-                    eprintln!(
-                        "  [skip] ftl-ts: no native Windows binary yet (tach uses tsgo/bun/tsc)"
-                    );
-                } else {
-                    ok &= update_single_binary(
-                        "ftl-ts",
-                        "rysana-os/ftlc",
-                        &format!("ftl-ts-{suffix}"),
-                        &ftl_dir.join("ftl-ts"),
-                        parsed.latest,
-                        &mut release_cache,
-                    );
-                }
+                ok &= update_single_binary(
+                    "ftl-ts",
+                    "rysana-os/ftlc",
+                    &format!("ftl-ts-{suffix}"),
+                    &ftl_dir.join("ftl-ts"),
+                    parsed.latest,
+                    &mut release_cache,
+                );
             }
             if do_cpp {
                 ok &= update_single_binary(
@@ -207,6 +223,73 @@ pub fn run_update(args: &[String]) -> ExitCode {
     } else {
         eprintln!("\nOne or more updates failed (check network, curl, or sha256 verification).");
         ExitCode::FAILURE
+    }
+}
+
+fn plan_forge_toolchain(backends: &[String], installed: &[String]) -> ForgeToolchainAction {
+    let Some(newest) = backends.first() else {
+        return ForgeToolchainAction::NoBackends;
+    };
+    if let Some(existing) = backends.iter().find(|backend| {
+        installed
+            .iter()
+            .any(|i| i == *backend || i.starts_with(&format!("{backend}-")))
+    }) {
+        return ForgeToolchainAction::AlreadyInstalled(existing.clone());
+    }
+    ForgeToolchainAction::Install(newest.clone())
+}
+
+fn ensure_forge_toolchain(forge_home: &Path, no_toolchain: bool) -> bool {
+    if no_toolchain || env::var("TACH_NO_RUSTUP").as_deref() == Ok("1") {
+        println!("  [skip] forge toolchain: skipped (--no-toolchain / TACH_NO_RUSTUP=1)");
+        return true;
+    }
+
+    let backends = forge_backends(Some(forge_home));
+    if backends.is_empty() {
+        return true;
+    }
+
+    if !has_rustup() {
+        println!(
+            "  [skip] forge toolchain: rustup not found (install rustc {} for Forge zero-LLVM)",
+            backends[0]
+        );
+        return true;
+    }
+
+    let installed = list_rustup_toolchains();
+    match plan_forge_toolchain(&backends, &installed) {
+        ForgeToolchainAction::NoBackends => true,
+        ForgeToolchainAction::AlreadyInstalled(tc) => {
+            println!("  [ok]   forge toolchain {tc} (already installed)");
+            true
+        }
+        ForgeToolchainAction::Install(tc) => {
+            println!(
+                "  [pull] rustup toolchain {tc} --profile minimal (for Forge zero-LLVM; --no-toolchain to skip)"
+            );
+            let status = Command::new("rustup")
+                .args([
+                    "toolchain",
+                    "install",
+                    &tc,
+                    "--profile",
+                    "minimal",
+                    "--no-self-update",
+                ])
+                .status();
+            if matches!(status, Ok(s) if s.success()) {
+                println!("  [ok]   forge toolchain {tc} (rustup minimal profile)");
+                true
+            } else {
+                eprintln!(
+                    "  [fail] forge toolchain {tc}: rustup install failed (run `rustup toolchain install {tc} --profile minimal` manually)"
+                );
+                false
+            }
+        }
     }
 }
 
@@ -627,25 +710,56 @@ mod tests {
             parse_update_args(&s(&[])).unwrap(),
             UpdateArgs {
                 scope: "all".into(),
-                latest: false
+                latest: false,
+                no_toolchain: false,
             }
         );
         assert_eq!(
             parse_update_args(&s(&["rust", "--latest"])).unwrap(),
             UpdateArgs {
                 scope: "rust".into(),
-                latest: true
+                latest: true,
+                no_toolchain: false,
             }
         );
         assert_eq!(
-            parse_update_args(&s(&["--latest", "ts"])).unwrap(),
+            parse_update_args(&s(&["--latest", "--no-toolchain", "ts"])).unwrap(),
             UpdateArgs {
                 scope: "ts".into(),
-                latest: true
+                latest: true,
+                no_toolchain: true,
             }
         );
         assert!(parse_update_args(&s(&["--bogus"])).is_err());
         assert!(parse_update_args(&s(&["python"])).is_err());
+    }
+
+    #[test]
+    fn plans_forge_toolchain_install_only_when_no_backend_matches() {
+        let backends = s(&["1.100.1", "1.99.1", "nightly-2026-11-13"]);
+
+        assert_eq!(
+            plan_forge_toolchain(&[], &s(&["1.98.0-aarch64-apple-darwin"])),
+            ForgeToolchainAction::NoBackends
+        );
+        assert_eq!(
+            plan_forge_toolchain(
+                &backends,
+                &s(&["1.98.0-aarch64-apple-darwin", "1.101.0-aarch64-apple-darwin"])
+            ),
+            ForgeToolchainAction::Install("1.100.1".into())
+        );
+        assert_eq!(
+            plan_forge_toolchain(
+                &backends,
+                &s(&["1.99.1-x86_64-unknown-linux-gnu", "1.101.0-x86_64-unknown-linux-gnu"])
+            ),
+            ForgeToolchainAction::AlreadyInstalled("1.99.1".into())
+        );
+        assert_eq!(
+            plan_forge_toolchain(&backends, &s(&["1.100.1"])),
+            ForgeToolchainAction::AlreadyInstalled("1.100.1".into())
+        );
     }
 
     #[test]

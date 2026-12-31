@@ -47,8 +47,8 @@ tach bench <subcmd>      # Time any subcommand
 ### Why these defaults?
 - **Rust (stable):** `Blaze` checks 350k+ LOC in `0.67 s`; `mbx` shares compiled crates across worktrees using real `rustc` (up to `13×` on an identical-code worktree; typically ~25–50% faster on workspaces with local edits or many incremental test targets); `Forge` cuts release builds up to `2×` with bit-exact codegen; `tach ship` keeps LLVM for final shipping artifacts.
 
-  `tach release` uses Forge's backend only when an installed rustc is one Forge ships a backend for (its `backend/` directory names them). On any other rustc, Forge compiles with LLVM: `tach doctor` and `tach release` both say so and name the `rustup toolchain install` line that changes it.
-- **TypeScript (experimental):** `ftl-ts` is 2–5× faster than `bun check` on `--noEmit` and uses clean exit codes (`2` = real TS errors vs `1`/`70` = unsupported feature), making automatic fallback surgical. Emit stays on official `tsgo`/`tsc` since `ftl-ts` emit is beta. Marked experimental while `ftl-ts` matures (no Windows binary yet) and bundler/test-runner routing (`package.json` scripts, Vitest/Jest vs `bun test`) is still evolving.
+  `tach release` uses Forge's backend only when an installed rustc is one Forge ships a backend for (its `backend/` directory names them). `tach update` automatically installs Forge's newest matching toolchain via `rustup toolchain install <ver> --profile minimal` (without changing your default toolchain; pass `--no-toolchain` or `TACH_NO_RUSTUP=1` to skip). On any other rustc, Forge compiles with LLVM: `tach doctor` and `tach release` both say so and name the `rustup` command that changes it.
+- **TypeScript (experimental):** `ftl-ts` is 2–5× faster than `bun check` on `--noEmit` and uses clean exit codes (`2` = real TS errors vs `1`/`70` = unsupported feature), making automatic fallback surgical. Emit stays on official `tsgo`/`tsc` since `ftl-ts` emit is beta. Marked experimental while `ftl-ts` matures and bundler/test-runner routing (`package.json` scripts, Vitest/Jest vs `bun test`) is still evolving.
 - **C / C++ (experimental):** `ftlc` is ~40× faster on standalone all-source C23/C++23 compiles, but deliberately skips `.a`/`.so` linking and macOS `-framework`. For CMake/Make projects, `mbx exec` + `clang`/`gcc` caches objects across worktrees, while `ftlc` handles fast direct compiles and `--ftl` opt-in. Marked experimental while `ftlc` matures and CMake/Make/`ctest` project integration is still early.
 
 ### Cross-Platform Fast Linkers
@@ -112,6 +112,7 @@ Tachyon stands on the shoulders of these open-source projects — all credit for
 - `TACH_BLAZE`, `TACH_MBX`, `TACH_FORGE`, `TACH_FTL_TS`, `TACH_FTLC`, `TACH_TSGO`, `TACH_BUN`, `TACH_TSC` — explicit binary paths
 - `TACH_LINKER=wild|mold|lld|default` — override automatic linker selection
 - `TACH_NO_FALLBACK=1` — disable automatic fallback on `Blaze`, `ftl-ts`, and `ftlc`
+- `TACH_NO_RUSTUP=1` — skip automatic `rustup toolchain install --profile minimal` for Forge during `tach update` (same as `--no-toolchain`)
 - `TACH_MBX_ALWAYS=1` — force `mbx` even when `CARGO_TARGET_DIR` / `.cargo/config.toml` `target-dir` is set
 - `CARGO_PROFILE_DEV_DEBUG` — overrides `tach build`'s default `line-tables-only`
 
