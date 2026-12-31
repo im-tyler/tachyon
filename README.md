@@ -1,6 +1,6 @@
 # Tachyon (`tach`)
 
-A lightweight, zero-dependency build orchestrator that routes each build phase to the fastest tool for the job across the three slowest-compiling languages — **Rust**, **TypeScript**, and **C / C++** — with automatic safe fallbacks to standard toolchains.
+A lightweight, zero-dependency build orchestrator that routes each build phase to the fastest tool for the job — primary support for **Rust**, with **experimental** support for **TypeScript** and **C / C++** — and automatic safe fallbacks to standard toolchains.
 
 > **Transparency note:** Tachyon is **not** a new compiler. It is a thin (~2 ms startup) Rust CLI orchestrator over independent open-source compilers and caches (all MIT / Apache-2.0). `tach` never bundles or redistributes their binaries in this repository; `tach update` fetches official releases directly from each upstream project's GitHub Releases and prints which backend ran on every command.
 
@@ -16,8 +16,8 @@ cargo install --path .
 tach update              # pulls Rust + TypeScript + C/C++ tools
 # or selectively:
 tach update rust         # Blaze, mbx, Forge (+ Wild & mold on Linux)
-tach update ts           # ftl-ts (TypeScript checker)
-tach update cpp          # ftlc (C23/C++23 compiler)
+tach update ts           # ftl-ts (TypeScript checker, experimental)
+tach update cpp          # ftlc (C23/C++23 compiler, experimental)
 
 # 3. Verify detected tools, linkers, toolchains, and disk space
 tach doctor
@@ -37,16 +37,16 @@ tach bench <subcmd>      # Time any subcommand
 
 `tach` detects the language from explicit source file arguments (`.rs`, `.ts`/`.tsx`, `.c`/`.cpp`) or the nearest `Cargo.toml`, `tsconfig.json`, `CMakeLists.txt`, or `Makefile` (override anytime with `--lang rust|ts|cpp` or `TACH_LANG`).
 
-| Language | `tach check` | `tach build` / `tach test` | `tach release` | `tach ship` (production) |
-|---|---|---|---|---|
-| **Rust** (`Cargo.toml`) | **[Blaze](https://github.com/indexable-inc/blaze)** → **[mbx](https://github.com/jdx/mr-boxington)** *(cached)* | **`mbx`** (`line-tables-only` debug + Linux `wild`/`mold`) | **[Forge](https://github.com/0xtlt/forge)** (2× faster, zero LLVM) | **stock `cargo --release` (LLVM)** |
-| **TypeScript** (`tsconfig.json`) | **[ftl-ts](https://github.com/rysana-os/ftlc/blob/main/ts/readme.md)** `--noEmit` → **[tsgo](https://github.com/microsoft/typescript-go)** → **[bun check](https://github.com/oven-sh/bun)** (1.5+) → `tsc` *(cached)* | **`tsgo`** → **`tsc`** *(opt-in `--ftl`)* / `bun test` | **`tsgo`** → **`tsc`** | **`tsgo`** / **`tsc`** (official emit) |
-| **C / C++** (`.c`/`.cpp`, `CMakeLists.txt`, `Makefile`) | **[ftlc](https://github.com/rysana-os/ftlc)** (direct files) → `clang`/`gcc` `-fsyntax-only` | **`mbx exec`** + `clang`/`gcc` *(opt-in `--ftl` for `ftlc`)* | **`mbx exec`** + `clang`/`gcc` | **`clang`/`gcc`** (`-O2`+) |
+| Language | Status | `tach check` | `tach build` / `tach test` | `tach release` | `tach ship` (production) |
+|---|---|---|---|---|---|
+| **Rust** (`Cargo.toml`) | **Stable** | **[Blaze](https://github.com/indexable-inc/blaze)** → **[mbx](https://github.com/jdx/mr-boxington)** *(cached)* | **`mbx`** (`line-tables-only` debug + Linux `wild`/`mold`) | **[Forge](https://github.com/0xtlt/forge)** (2× faster, zero LLVM) | **stock `cargo --release` (LLVM)** |
+| **TypeScript** (`tsconfig.json`) | **Experimental** | **[ftl-ts](https://github.com/rysana-os/ftlc/blob/main/ts/readme.md)** `--noEmit` → **[tsgo](https://github.com/microsoft/typescript-go)** → **[bun check](https://github.com/oven-sh/bun)** (1.5+) → `tsc` *(cached)* | **`tsgo`** → **`tsc`** *(opt-in `--ftl`)* / `bun test` | **`tsgo`** → **`tsc`** | **`tsgo`** / **`tsc`** (official emit) |
+| **C / C++** (`.c`/`.cpp`, `CMakeLists.txt`, `Makefile`) | **Experimental** | **[ftlc](https://github.com/rysana-os/ftlc)** (direct files) → `clang`/`gcc` `-fsyntax-only` | **`mbx exec`** + `clang`/`gcc` *(opt-in `--ftl` for `ftlc`)* | **`mbx exec`** + `clang`/`gcc` | **`clang`/`gcc`** (`-O2`+) |
 
 ### Why these defaults?
-- **Rust:** `Blaze` checks 350k+ LOC in `0.67 s`; `mbx` cuts fresh worktrees `13×` using real `rustc`; `Forge` cuts release builds `2×` with 5,302/5,302 tests passing; `tach ship` keeps LLVM for final shipping artifacts.
-- **TypeScript:** `ftl-ts` is 2–5× faster than `bun check` on `--noEmit` and uses clean exit codes (`2` = real TS errors vs `1`/`70` = unsupported feature), making automatic fallback surgical. Emit stays on official `tsgo`/`tsc` since `ftl-ts` emit is beta.
-- **C / C++:** `ftlc` is ~40× faster on standalone all-source C23/C++23 compiles, but deliberately skips `.a`/`.so` linking and macOS `-framework`. For real CMake/Make projects, `mbx exec` + `clang`/`gcc` caches every C/C++ object across worktrees with 100% compatibility, while `ftlc` handles fast direct compiles and `--ftl` opt-in.
+- **Rust (stable):** `Blaze` checks 350k+ LOC in `0.67 s`; `mbx` cuts fresh worktrees `13×` using real `rustc`; `Forge` cuts release builds `2×` with 5,302/5,302 tests passing; `tach ship` keeps LLVM for final shipping artifacts.
+- **TypeScript (experimental):** `ftl-ts` is 2–5× faster than `bun check` on `--noEmit` and uses clean exit codes (`2` = real TS errors vs `1`/`70` = unsupported feature), making automatic fallback surgical. Emit stays on official `tsgo`/`tsc` since `ftl-ts` emit is beta. Marked experimental while `ftl-ts` matures (no Windows binary yet) and bundler/test-runner routing (`package.json` scripts, Vitest/Jest vs `bun test`) is still evolving.
+- **C / C++ (experimental):** `ftlc` is ~40× faster on standalone all-source C23/C++23 compiles, but deliberately skips `.a`/`.so` linking and macOS `-framework`. For CMake/Make projects, `mbx exec` + `clang`/`gcc` caches objects across worktrees, while `ftlc` handles fast direct compiles and `--ftl` opt-in. Marked experimental while `ftlc` matures and CMake/Make/`ctest` project integration is still early.
 
 ### Cross-Platform Fast Linkers
 
