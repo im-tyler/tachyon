@@ -132,11 +132,60 @@ pub fn apply_fast_linker(cmd: &mut Command) {
     };
 
     if let Some(merged) = merge_linker_rustflags(existing.as_deref(), &inj.rustflags_addition) {
+        note_shared_target(cmd, linker.name);
         cmd.env("RUSTFLAGS", merged);
         if let Some(dir) = inj.extra_path_dir {
             prepend_to_path(cmd, &dir);
         }
     }
+}
+
+/// The fast linker rides on `RUSTFLAGS`, which cargo folds into every
+/// unit's fingerprint: a target directory with artifacts built without it
+/// is rebuilt whole, once, and again whole when the caller goes back to
+/// plain cargo. Say so the first time a directory sees a linker through
+/// `tach` (a marker beside the artifacts remembers), since nothing else
+/// announces a rebuild that is nobody's mistake.
+fn note_shared_target(cmd: &Command, linker: &str) {
+    let Some(target) = target_dir(cmd) else {
+        return;
+    };
+    let has_artifacts = ["debug", "release"].iter().any(|d| target.join(d).is_dir());
+    let marker = target.join(".tach-linker");
+    let previous = fs::read_to_string(&marker).ok();
+    if previous.as_deref().map(str::trim) != Some(linker) && has_artifacts {
+        eprintln!(
+            "[tach] note: the {linker} linker rides on RUSTFLAGS, so {} is rebuilt whole once (and again if you go back to plain cargo on it); TACH_LINKER=default keeps cargo's linker",
+            target.display()
+        );
+    }
+    if previous.as_deref().map(str::trim) != Some(linker) {
+        let _ = fs::write(&marker, format!("{linker}\n"));
+    }
+}
+
+/// The target directory a cargo command will build into: `--target-dir`
+/// on the command line, else `CARGO_TARGET_DIR`.
+fn target_dir(cmd: &Command) -> Option<PathBuf> {
+    target_dir_from_args(cmd.get_args())
+        .or_else(|| env::var("CARGO_TARGET_DIR").ok())
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+fn target_dir_from_args(mut args: std::process::CommandArgs<'_>) -> Option<String> {
+    let mut pending = false;
+    for a in args.by_ref() {
+        if pending {
+            return Some(a.to_string_lossy().to_string());
+        }
+        if a == "--target-dir" {
+            pending = true;
+        } else if let Some(v) = a.to_str().and_then(|s| s.strip_prefix("--target-dir=")) {
+            return Some(v.to_string());
+        }
+    }
+    None
 }
 
 /// Apply fast linker flags directly to a `clang`/`gcc` invocation (`tach build` on C/C++).
@@ -255,6 +304,25 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_target_dir_on_the_command_line() {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["test", "--locked", "--target-dir", "/tmp/t", "-p", "x"]);
+        assert_eq!(
+            target_dir_from_args(cmd.get_args()).as_deref(),
+            Some("/tmp/t")
+        );
+        let mut cmd = Command::new("cargo");
+        cmd.args(["build", "--target-dir=/tmp/u"]);
+        assert_eq!(
+            target_dir_from_args(cmd.get_args()).as_deref(),
+            Some("/tmp/u")
+        );
+        let mut cmd = Command::new("cargo");
+        cmd.args(["check", "--locked"]);
+        assert_eq!(target_dir_from_args(cmd.get_args()), None);
+    }
 
     #[test]
     fn builds_wild_flags_for_clang_and_gcc() {
