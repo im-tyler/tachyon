@@ -21,6 +21,11 @@ pub fn has_cargo_only_check_flags(args: &[String]) -> bool {
         "--target",
         "--manifest-path",
         "--message-format",
+        // Resolution flags: Blaze's own CLI is `blaze check [--fresh]
+        // [DIR | FILE.rs]`, and it answers these with its usage line.
+        "--locked",
+        "--offline",
+        "--frozen",
     ];
     args.iter().any(|a| {
         CARGO_FLAGS.contains(&a.as_str())
@@ -39,6 +44,11 @@ pub fn has_cargo_only_check_flags(args: &[String]) -> bool {
 /// inside external Cargo registry/git dependencies) rather than a genuine Rust
 /// compile error in user code.
 pub fn is_blaze_unsupported_error(output: &str) -> bool {
+    // Blaze's own usage line: a flag it does not take is not a failed
+    // check of the user's code.
+    if output.trim_start().starts_with("blaze: usage:") {
+        return true;
+    }
     if output.contains("not checked:")
         || output.contains("not fetched:")
         || output.contains("UnsupportedNativeFlag")
@@ -101,6 +111,15 @@ mod tests {
         assert!(has_cargo_only_check_flags(&s(&["--no-default-features"])));
         assert!(has_cargo_only_check_flags(&s(&["--features=server"])));
         assert!(has_cargo_only_check_flags(&s(&["--workspace"])));
+        assert!(has_cargo_only_check_flags(&s(&["--locked"])));
+        assert!(has_cargo_only_check_flags(&s(&["-p", "x", "--locked", "--no-fail-fast"])));
+    }
+
+    #[test]
+    fn blazes_usage_line_is_unsupported_not_a_failed_check() {
+        assert!(is_blaze_unsupported_error(
+            "blaze: usage: blaze check [--fresh] [DIR | FILE.rs]\n"
+        ));
     }
 
     #[test]

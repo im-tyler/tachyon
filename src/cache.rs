@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Walk up from `start` to find the outermost directory containing `marker` (e.g. `Cargo.toml` or `tsconfig.json`).
 pub fn find_marker_root(start: &Path, marker: &str) -> PathBuf {
@@ -28,8 +29,28 @@ fn cache_file_path(tool: &str) -> Option<PathBuf> {
     Some(base.join("tach").join(format!("{tool}-skip.txt")))
 }
 
+/// The directory a workspace's skip entries are keyed by: its git common
+/// directory when it is in a repository, so every worktree of one
+/// repository shares what Blaze made of it (a fresh worktree does not
+/// pay Blaze's attempt again); else its own path.
+pub fn identity_root(root: &Path) -> PathBuf {
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output();
+    if let Ok(o) = &out
+        && o.status.success()
+    {
+        let common = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !common.is_empty() {
+            return PathBuf::from(common);
+        }
+    }
+    root.to_path_buf()
+}
+
 pub fn make_skip_key(root: &Path, version: &str) -> String {
-    format!("{}|{}", root.display(), version.trim())
+    format!("{}|{}", identity_root(root).display(), version.trim())
 }
 
 pub fn is_skipped(tool: &str, root: &Path, version: &str) -> bool {
@@ -55,7 +76,7 @@ pub fn record_skip(tool: &str, root: &Path, version: &str) {
     if existing.lines().any(|l| l.trim() == key) {
         return;
     }
-    let prefix = format!("{}|", root.display());
+    let prefix = format!("{}|", identity_root(root).display());
     let mut lines: Vec<String> = existing
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with(&prefix))
@@ -72,7 +93,7 @@ pub fn clear_skip(tool: &str, root: &Path) {
     let Ok(existing) = fs::read_to_string(&path) else {
         return;
     };
-    let prefix = format!("{}|", root.display());
+    let prefix = format!("{}|", identity_root(root).display());
     let lines: Vec<&str> = existing
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with(&prefix))
@@ -104,5 +125,31 @@ mod tests {
     fn skip_key_formats_cleanly() {
         let key = make_skip_key(Path::new("/tmp/foo"), "blaze 0.20261222.2\n");
         assert_eq!(key, "/tmp/foo|blaze 0.20261222.2");
+    }
+
+    #[test]
+    fn worktrees_of_one_repository_share_a_skip() {
+        let dir = std::env::temp_dir().join(format!("tach-skips-{}", std::process::id()));
+        let main = dir.join("main");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&main).unwrap();
+        let git = |args: &[&str], cwd: &Path| {
+            Command::new("git").current_dir(cwd).args(args).output().unwrap()
+        };
+        assert!(git(&["init", "-q"], &main).status.success());
+        std::fs::write(main.join("Cargo.toml"), "[package]\nname=\"a\"\n").unwrap();
+        git(&["add", "."], &main);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c"], &main);
+        assert!(git(&["worktree", "add", "-q", other.to_str().unwrap(), "-b", "w"], &main)
+            .status
+            .success());
+        let key_main = make_skip_key(&main, "blaze 1");
+        let key_other = make_skip_key(&other, "blaze 1");
+        assert_eq!(key_main, key_other, "one repository, one key");
+        assert!(
+            key_main.starts_with(&format!("{}|", main.join(".git").display())),
+            "{key_main}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
