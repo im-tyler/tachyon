@@ -45,7 +45,7 @@ tach bench <subcmd>      # Time any subcommand
 | **C / C++** (`.c`/`.cpp`, `CMakeLists.txt`, `Makefile`) | **Experimental** | **[ftlc](https://github.com/rysana-os/ftlc)** (direct files) → `clang`/`gcc` `-fsyntax-only` | **`mbx exec`** + `clang`/`gcc` *(opt-in `--ftl` for `ftlc`)* | **`mbx exec`** + `clang`/`gcc` | **`clang`/`gcc`** (`-O2`+) |
 
 ### Why these defaults?
-- **Rust (stable):** `Blaze` checks 350k+ LOC in `0.67 s`; `mbx` cuts fresh worktrees `13×` using real `rustc`; `Forge` cuts release builds `2×` with 5,302/5,302 tests passing; `tach ship` keeps LLVM for final shipping artifacts.
+- **Rust (stable):** `Blaze` checks 350k+ LOC in `0.67 s`; `mbx` shares compiled crates across worktrees using real `rustc` (up to `13×` on an identical-code worktree; typically ~25–50% faster on workspaces with local edits or many incremental test targets); `Forge` cuts release builds up to `2×` with bit-exact codegen; `tach ship` keeps LLVM for final shipping artifacts.
 
   `tach release` uses Forge's backend only when an installed rustc is one Forge ships a backend for (its `backend/` directory names them). On any other rustc, Forge compiles with LLVM: `tach doctor` and `tach release` both say so and name the `rustup toolchain install` line that changes it.
 - **TypeScript (experimental):** `ftl-ts` is 2–5× faster than `bun check` on `--noEmit` and uses clean exit codes (`2` = real TS errors vs `1`/`70` = unsupported feature), making automatic fallback surgical. Emit stays on official `tsgo`/`tsc` since `ftl-ts` emit is beta. Marked experimental while `ftl-ts` matures (no Windows binary yet) and bundler/test-runner routing (`package.json` scripts, Vitest/Jest vs `bun test`) is still evolving.
@@ -79,6 +79,13 @@ Measured Dec 2026 on an Apple M4 (10 cores, 24 GB) against a 387k-line Rust data
 | Fresh worktree debug build (identical) | 7.66 s | **1.13 s** *(mbx)* | **6.8× faster** |
 | Fresh worktree debug build (1-fn edit) | 7.66 s | **1.29 s** *(mbx)* | **5.9× faster** |
 | Warm 1-fn edit `check` (bare async + proc-macros) | — | **0.16 s** *(Blaze)* | **160 ms** |
+
+### What to Expect on Real Workspaces
+
+- **Fresh worktrees (`mbx`):** The `13×` headline above is an identical-code worktree where nearly every crate is a cache hit. On workspaces with local edits or many incremental test targets (which `mbx` rebuilds per worktree by design), expect roughly **25–50% faster** builds (e.g., `57.9 s → 30.4 s` and `91.0 s → 61.2 s` on a 450-crate Linux workspace).
+- **Type checks (`Blaze`):** Sub-second on pure-Rust crates; workspaces with unsupported native build scripts fall back to `mbx check` automatically and share that skip once per repository across all worktrees.
+- **Release builds (`Forge`):** Requires a `rustc` toolchain Forge ships a backend for (`tach doctor` shows which); otherwise Forge falls back to LLVM. On a 2,137-test float-heavy Linux x86_64 release suite, Forge matched LLVM bit-for-bit (`104 s → 83 s`).
+- **Mixing `tach` and plain `cargo`:** On Linux, `tach` injects the fast linker via `RUSTFLAGS`, which changes Cargo's unit fingerprints — avoid alternating `cargo` and `tach` on the same target directory, or set `TACH_LINKER=default` (`tach` warns once when it detects this).
 
 ---
 

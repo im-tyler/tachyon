@@ -11,7 +11,7 @@ mod update;
 
 use std::env;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
@@ -575,7 +575,114 @@ fn run_doctor() -> ExitCode {
         }
     }
 
+    if let Some(mbx) = &paths.mbx {
+        print_mbx_disk_budget(mbx);
+    }
+
     ExitCode::SUCCESS
+}
+
+fn print_mbx_disk_budget(mbx: &Path) {
+    let Ok(out) = Command::new(mbx).arg("doctor").output() else {
+        return;
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let Some((budget_bytes, budget_label)) = parse_mbx_doctor_budget(&text) else {
+        return;
+    };
+    let cache_dir = parse_mbx_doctor_cache_dir(&text);
+    let probe_path = cache_dir
+        .as_deref()
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| Path::new("."));
+    let avail_bytes = df_available_bytes(probe_path);
+
+    match avail_bytes {
+        Some(avail) => {
+            let avail_label = format_gib(avail);
+            println!("mbx cache budget: {budget_label} ({avail_label} free)");
+            if budget_bytes > avail {
+                println!(
+                    "  [warn] mbx cache budget ({budget_label}) exceeds free disk space ({avail_label}); cap it with `mbx settings set gc.max_total_size <size>`"
+                );
+            }
+        }
+        None => println!("mbx cache budget: {budget_label}"),
+    }
+}
+
+fn parse_mbx_doctor_budget(output: &str) -> Option<(u64, String)> {
+    for line in output.lines() {
+        let Some(idx) = line.find(" budget") else {
+            continue;
+        };
+        let before = line[..idx].trim_end();
+        let mut tokens = before.split_whitespace().rev();
+        let unit = tokens.next()?;
+        let num_str = tokens.next()?;
+        let num: f64 = num_str.parse().ok()?;
+        let mult: f64 = match unit.to_ascii_lowercase().as_str() {
+            "b" => 1.0,
+            "kib" | "k" => 1024.0,
+            "kb" => 1_000.0,
+            "mib" | "m" => 1024.0 * 1024.0,
+            "mb" => 1_000_000.0,
+            "gib" | "g" => 1024.0 * 1024.0 * 1024.0,
+            "gb" => 1_000_000_000.0,
+            "tib" | "t" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+            "tb" => 1_000_000_000_000.0,
+            _ => continue,
+        };
+        if num >= 0.0 {
+            return Some(((num * mult).round() as u64, format!("{num_str} {unit}")));
+        }
+    }
+    None
+}
+
+fn parse_mbx_doctor_cache_dir(output: &str) -> Option<PathBuf> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("ok")
+            .or_else(|| trimmed.strip_prefix("warn"))
+            .map(str::trim_start)?;
+        let Some(after_cache) = rest.strip_prefix("cache") else {
+            continue;
+        };
+        if !after_cache.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let body = after_cache.trim();
+        let path_str = body.split(" is ").next().unwrap_or(body).trim();
+        if !path_str.is_empty() {
+            return Some(PathBuf::from(path_str));
+        }
+    }
+    None
+}
+
+fn df_available_bytes(path: &Path) -> Option<u64> {
+    let out = Command::new("df").arg("-Pk").arg(path).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_df_pk_available_bytes(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_df_pk_available_bytes(stdout: &str) -> Option<u64> {
+    let data = stdout.lines().nth(1)?;
+    let avail_kib: u64 = data.split_whitespace().nth(3)?.parse().ok()?;
+    avail_kib.checked_mul(1024)
+}
+
+fn format_gib(bytes: u64) -> String {
+    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    format!("{gib:.1} GiB")
 }
 
 fn print_tool(label: &str, path: Option<&Path>) {
@@ -630,5 +737,37 @@ linker = "clang"
 # target-dir = "/tmp/foo"
 "#;
         assert_eq!(linker::toml_build_target_dir(commented), None);
+    }
+
+    #[test]
+    fn parses_mbx_doctor_budget_and_cache_dir() {
+        let sample = "\
+  ok  cache        /Users/tyler/Library/Application Support/mbx is writable
+  ok  config       20.0 GiB budget, automatic gc enabled, managed targets enabled
+";
+        assert_eq!(
+            parse_mbx_doctor_budget(sample),
+            Some((20 * 1024 * 1024 * 1024, "20.0 GiB".to_string()))
+        );
+        assert_eq!(
+            parse_mbx_doctor_cache_dir(sample),
+            Some(PathBuf::from(
+                "/Users/tyler/Library/Application Support/mbx"
+            ))
+        );
+        assert_eq!(
+            parse_mbx_doctor_budget("  ok  config       85 GiB budget, automatic gc enabled\n"),
+            Some((85 * 1024 * 1024 * 1024, "85 GiB".to_string()))
+        );
+        assert_eq!(parse_mbx_doctor_budget("no budget here"), None);
+    }
+
+    #[test]
+    fn parses_df_pk_available_bytes() {
+        let df_out = "\
+Filesystem   1024-blocks      Used Available Capacity Mounted on
+/dev/disk3s1   482797652 450391596   6355496    99%   /System/Volumes/Data
+";
+        assert_eq!(parse_df_pk_available_bytes(df_out), Some(6_355_496 * 1024));
     }
 }
