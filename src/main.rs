@@ -2,7 +2,9 @@ mod cache;
 mod cpp;
 mod detect;
 mod linker;
+mod pins;
 mod router;
+mod sha256;
 mod tools;
 mod ts;
 mod update;
@@ -79,7 +81,7 @@ USAGE:
   tach release [ARGS...]               Fast optimized  (Rust: Forge zero-LLVM | TS: tsgo/tsc | C/C++: mbx exec)
   tach ship [ARGS...]                  Verified ship   (Rust: cargo+LLVM | TS: tsgo/tsc | C/C++: clang/gcc)
   tach bench <SUBCMD> [ARGS...]        Run any subcommand and print wall time
-  tach update [all|rust|ts|cpp]        Pull latest Blaze, mbx, Forge, Wild/mold, ftl-ts, and ftlc
+  tach update [all|rust|ts|cpp] [--latest]  Install pinned SHA-256-verified tools (--latest for upstream HEAD)
   tach doctor                          Inspect detected tools, linkers, skip-cache, and disk
   tach setup                           Print global install & mbx setup steps
 

@@ -1,8 +1,23 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use crate::pins::{ToolPin, lookup_pin};
+use crate::sha256::{is_valid_sha256_hex, verify_file};
 use crate::tools::find_tools_root_or_default;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpdateArgs {
+    scope: String,
+    latest: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ReleaseInfo {
+    tag: String,
+    asset_digests: HashMap<String, String>,
+}
 
 fn target_triple() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -31,16 +46,49 @@ fn ftl_platform_suffix() -> Option<&'static str> {
     }
 }
 
-pub fn run_update(args: &[String]) -> ExitCode {
-    let scope = args.first().map(String::as_str).unwrap_or("all");
-    let do_rust = matches!(scope, "all" | "rust" | "rs");
-    let do_ts = matches!(scope, "all" | "ts" | "typescript");
-    let do_cpp = matches!(scope, "all" | "cpp" | "c" | "c++");
+fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
+    let mut scope: Option<String> = None;
+    let mut latest = false;
 
-    if !do_rust && !do_ts && !do_cpp {
-        eprintln!("usage: tach update [all|rust|ts|cpp]");
-        return ExitCode::from(2);
+    for arg in args {
+        match arg.as_str() {
+            "--latest" => latest = true,
+            a if a.starts_with('-') => {
+                return Err(format!("unknown flag `{a}`"));
+            }
+            s => {
+                if scope.is_some() {
+                    return Err(format!("unexpected extra argument `{s}`"));
+                }
+                scope = Some(s.to_string());
+            }
+        }
     }
+
+    let scope = scope.unwrap_or_else(|| "all".to_string());
+    if !matches!(
+        scope.as_str(),
+        "all" | "rust" | "rs" | "ts" | "typescript" | "cpp" | "c" | "c++"
+    ) {
+        return Err(format!("unknown scope `{scope}`"));
+    }
+
+    Ok(UpdateArgs { scope, latest })
+}
+
+pub fn run_update(args: &[String]) -> ExitCode {
+    let parsed = match parse_update_args(args) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("[tach update] {msg}");
+            eprintln!("usage: tach update [all|rust|ts|cpp] [--latest]");
+            return ExitCode::from(2);
+        }
+    };
+
+    let do_rust = matches!(parsed.scope.as_str(), "all" | "rust" | "rs");
+    let do_ts = matches!(parsed.scope.as_str(), "all" | "ts" | "typescript");
+    let do_cpp = matches!(parsed.scope.as_str(), "all" | "cpp" | "c" | "c++");
 
     let tools_root = find_tools_root_or_default();
     if let Err(e) = fs::create_dir_all(&tools_root) {
@@ -48,45 +96,62 @@ pub fn run_update(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let mode_label = if parsed.latest {
+        "latest (GitHub asset sha256 verified)"
+    } else {
+        "pinned (hardcoded sha256 verified)"
+    };
     println!(
-        "Updating Tachyon tools ({scope}) in {}...\n",
+        "Updating Tachyon tools ({}, {mode_label}) in {}...\n",
+        parsed.scope,
         tools_root.display()
     );
 
+    let mut release_cache: HashMap<&'static str, ReleaseInfo> = HashMap::new();
     let mut ok = true;
 
     if do_rust {
         if let Some(triple) = target_triple() {
-            ok &= update_github_tarball(
+            ok &= update_tarball(
                 "mbx",
                 "jdx/mr-boxington",
                 &format!("mbx-{triple}.tar.gz"),
                 &tools_root.join("mbx"),
+                parsed.latest,
+                &mut release_cache,
             );
-            ok &= update_github_tarball(
+            ok &= update_tarball(
                 "forge",
                 "0xtlt/forge",
                 &format!("forge-{{TAG}}-{triple}.tar.gz"),
                 &tools_root.join("forge"),
+                parsed.latest,
+                &mut release_cache,
             );
-            ok &= update_github_tarball(
+            ok &= update_tarball(
                 "blaze",
                 "indexable-inc/blaze",
                 &format!("blaze-{{TAG}}-{triple}.tar.gz"),
                 &tools_root.join("blaze"),
+                parsed.latest,
+                &mut release_cache,
             );
             if let Some(mold_arch) = mold_linux_arch() {
-                ok &= update_github_tarball(
+                ok &= update_tarball(
                     "wild",
                     "wild-linker/wild",
                     &format!("wild-linker-{{TAG}}-{triple}.tar.gz"),
                     &tools_root.join("wild"),
+                    parsed.latest,
+                    &mut release_cache,
                 );
-                ok &= update_github_tarball(
+                ok &= update_tarball(
                     "mold",
                     "rui314/mold",
                     &format!("mold-{{VERSION}}-{mold_arch}.tar.gz"),
                     &tools_root.join("mold"),
+                    parsed.latest,
+                    &mut release_cache,
                 );
             }
         } else {
@@ -101,32 +166,31 @@ pub fn run_update(args: &[String]) -> ExitCode {
     if do_ts || do_cpp {
         if let Some(suffix) = ftl_platform_suffix() {
             let ftl_dir = tools_root.join("ftlc");
-            if let Some(tag) = fetch_latest_tag("rysana-os/ftlc") {
-                if do_ts {
-                    if suffix == "x64-windows" {
-                        eprintln!("  [skip] ftl-ts: no native Windows binary yet (tach uses tsgo/bun/tsc)");
-                    } else {
-                        ok &= download_single_binary(
-                            "ftl-ts",
-                            "rysana-os/ftlc",
-                            &tag,
-                            &format!("ftl-ts-{suffix}"),
-                            &ftl_dir.join("ftl-ts"),
-                        );
-                    }
-                }
-                if do_cpp {
-                    ok &= download_single_binary(
-                        "ftlc",
+            if do_ts {
+                if suffix == "x64-windows" {
+                    eprintln!(
+                        "  [skip] ftl-ts: no native Windows binary yet (tach uses tsgo/bun/tsc)"
+                    );
+                } else {
+                    ok &= update_single_binary(
+                        "ftl-ts",
                         "rysana-os/ftlc",
-                        &tag,
-                        &format!("ftlc-{suffix}"),
-                        &ftl_dir.join("ftlc"),
+                        &format!("ftl-ts-{suffix}"),
+                        &ftl_dir.join("ftl-ts"),
+                        parsed.latest,
+                        &mut release_cache,
                     );
                 }
-            } else {
-                eprintln!("  [fail] ftlc/ftl-ts: could not fetch latest tag from rysana-os/ftlc");
-                ok = false;
+            }
+            if do_cpp {
+                ok &= update_single_binary(
+                    "ftlc",
+                    "rysana-os/ftlc",
+                    &format!("ftlc-{suffix}"),
+                    &ftl_dir.join("ftlc"),
+                    parsed.latest,
+                    &mut release_cache,
+                );
             }
         } else {
             eprintln!(
@@ -141,43 +205,70 @@ pub fn run_update(args: &[String]) -> ExitCode {
         println!("\nDone. Run `tach doctor` to verify versions.");
         ExitCode::SUCCESS
     } else {
-        eprintln!("\nOne or more updates failed (check network / curl).");
+        eprintln!("\nOne or more updates failed (check network, curl, or sha256 verification).");
         ExitCode::FAILURE
     }
 }
 
-fn fetch_latest_tag(repo: &str) -> Option<String> {
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let out = Command::new("curl")
-        .args(["-fsSL", "-A", "tachyon-build/0.3", &url])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+fn resolve_target(
+    name: &str,
+    repo: &'static str,
+    asset_pattern: &str,
+    latest: bool,
+    cache: &mut HashMap<&'static str, ReleaseInfo>,
+) -> Result<(String, String, String), String> {
+    if !latest {
+        let pin: &ToolPin = lookup_pin(name, std::env::consts::OS, std::env::consts::ARCH)
+            .ok_or_else(|| {
+                format!(
+                    "no pinned release for {name} on {}-{} (pass --latest to pull upstream release)",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                )
+            })?;
+        return Ok((
+            pin.tag.to_string(),
+            pin.asset.to_string(),
+            pin.sha256.to_string(),
+        ));
     }
-    let body = String::from_utf8_lossy(&out.stdout);
-    extract_tag_name(&body)
+
+    let info = if let Some(cached) = cache.get(repo) {
+        cached
+    } else {
+        let fetched = fetch_latest_release(repo)
+            .ok_or_else(|| format!("could not fetch latest release metadata from {repo}"))?;
+        cache.insert(repo, fetched);
+        cache.get(repo).unwrap()
+    };
+
+    let asset = expand_asset_pattern(asset_pattern, &info.tag);
+    let sha256 = info.asset_digests.get(&asset).cloned().ok_or_else(|| {
+        format!(
+            "upstream release {repo}@{} did not publish a sha256 digest for {asset} (refusing unverified download)",
+            info.tag
+        )
+    })?;
+    Ok((info.tag.clone(), asset, sha256))
 }
 
-fn extract_tag_name(json: &str) -> Option<String> {
-    let marker = "\"tag_name\"";
-    let idx = json.find(marker)?;
-    let rest = &json[idx + marker.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let after = after.strip_prefix('"')?;
-    let end = after.find('"')?;
-    Some(after[..end].to_string())
-}
+fn update_single_binary(
+    name: &str,
+    repo: &'static str,
+    asset_pattern: &str,
+    dest: &Path,
+    latest: bool,
+    cache: &mut HashMap<&'static str, ReleaseInfo>,
+) -> bool {
+    let (tag, asset, expected_sha256) =
+        match resolve_target(name, repo, asset_pattern, latest, cache) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("  [fail] {name}: {e}");
+                return false;
+            }
+        };
 
-fn expand_asset_pattern(pattern: &str, tag: &str) -> String {
-    let version = tag.strip_prefix('v').unwrap_or(tag);
-    pattern
-        .replace("{TAG}", tag)
-        .replace("{VERSION}", version)
-}
-
-fn download_single_binary(name: &str, repo: &str, tag: &str, asset: &str, dest: &Path) -> bool {
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
     println!("  [pull] {name} {tag} <- {asset}");
     if let Some(parent) = dest.parent()
@@ -186,7 +277,9 @@ fn download_single_binary(name: &str, repo: &str, tag: &str, asset: &str, dest: 
         eprintln!("  [fail] {name}: mkdir failed: {e}");
         return false;
     }
+
     let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
+    let _ = fs::remove_file(&tmp);
     let dl = Command::new("curl")
         .args(["-fsSL", "-o"])
         .arg(&tmp)
@@ -197,6 +290,13 @@ fn download_single_binary(name: &str, repo: &str, tag: &str, asset: &str, dest: 
         let _ = fs::remove_file(&tmp);
         return false;
     }
+
+    if let Err(e) = verify_file(&tmp, &expected_sha256) {
+        eprintln!("  [fail] {name}: {e}");
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -211,16 +311,28 @@ fn download_single_binary(name: &str, repo: &str, tag: &str, asset: &str, dest: 
         let _ = fs::remove_file(&tmp);
         return false;
     }
-    println!("  [ok]   {name} updated to {tag}");
+
+    println!("  [ok]   {name} {tag} (sha256 verified)");
     true
 }
 
-fn update_github_tarball(name: &str, repo: &str, asset_pattern: &str, dest: &Path) -> bool {
-    let Some(tag) = fetch_latest_tag(repo) else {
-        eprintln!("  [fail] {name}: could not fetch latest release tag from {repo}");
-        return false;
-    };
-    let asset = expand_asset_pattern(asset_pattern, &tag);
+fn update_tarball(
+    name: &str,
+    repo: &'static str,
+    asset_pattern: &str,
+    dest: &Path,
+    latest: bool,
+    cache: &mut HashMap<&'static str, ReleaseInfo>,
+) -> bool {
+    let (tag, asset, expected_sha256) =
+        match resolve_target(name, repo, asset_pattern, latest, cache) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("  [fail] {name}: {e}");
+                return false;
+            }
+        };
+
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
     println!("  [pull] {name} {tag} <- {asset}");
 
@@ -239,6 +351,12 @@ fn update_github_tarball(name: &str, repo: &str, asset_pattern: &str, dest: &Pat
         .status();
     if !matches!(dl, Ok(s) if s.success()) {
         eprintln!("  [fail] {name}: download failed ({url})");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return false;
+    }
+
+    if let Err(e) = verify_file(&archive, &expected_sha256) {
+        eprintln!("  [fail] {name}: {e}");
         let _ = fs::remove_dir_all(&tmp_dir);
         return false;
     }
@@ -263,18 +381,300 @@ fn update_github_tarball(name: &str, repo: &str, asset_pattern: &str, dest: &Pat
         return false;
     }
 
-    println!("  [ok]   {name} updated to {tag}");
+    println!("  [ok]   {name} {tag} (sha256 verified)");
     true
+}
+
+fn fetch_latest_release(repo: &str) -> Option<ReleaseInfo> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let out = Command::new("curl")
+        .args(["-fsSL", "-A", "tachyon-build/0.3", &url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    parse_release_json(&body)
+}
+
+fn parse_release_json(json: &str) -> Option<ReleaseInfo> {
+    let tag = extract_top_level_string(json, "tag_name")?;
+    let asset_digests = extract_asset_digests(json);
+    Some(ReleaseInfo { tag, asset_digests })
+}
+
+fn expand_asset_pattern(pattern: &str, tag: &str) -> String {
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    pattern
+        .replace("{TAG}", tag)
+        .replace("{VERSION}", version)
+}
+
+/// Extract a direct string property from a JSON object at brace depth 1.
+fn extract_top_level_string(json: &str, target_key: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    let mut obj_depth: i32 = 0;
+    let mut arr_depth: i32 = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let (s, next) = read_json_string(json, i)?;
+                i = next;
+                if obj_depth == 1 && arr_depth == 0 {
+                    let after_ws = skip_ws(bytes, i);
+                    if after_ws < bytes.len() && bytes[after_ws] == b':' {
+                        let val_start = skip_ws(bytes, after_ws + 1);
+                        if s == target_key && val_start < bytes.len() && bytes[val_start] == b'"' {
+                            let (val, _) = read_json_string(json, val_start)?;
+                            return Some(val);
+                        }
+                        i = after_ws + 1;
+                    }
+                }
+            }
+            b'{' => {
+                obj_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                obj_depth -= 1;
+                i += 1;
+            }
+            b'[' => {
+                arr_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                arr_depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Extract `asset_name -> sha256_hex` from the top-level `"assets": [ ... ]` array.
+fn extract_asset_digests(json: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(assets_slice) = find_top_level_array(json, "assets") else {
+        return map;
+    };
+
+    let bytes = assets_slice.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if let Some((_, next)) = read_json_string(assets_slice, i) {
+                    i = next;
+                } else {
+                    break;
+                }
+            }
+            b'{' => {
+                let start = i;
+                let Some(end) = find_matching_delim(assets_slice, start, b'{', b'}') else {
+                    break;
+                };
+                let obj = &assets_slice[start..=end];
+                if let (Some(name), Some(digest)) = (
+                    extract_top_level_string(obj, "name"),
+                    extract_top_level_string(obj, "digest"),
+                ) && let Some(hex) = digest.strip_prefix("sha256:")
+                {
+                    let lower = hex.to_ascii_lowercase();
+                    if is_valid_sha256_hex(&lower) {
+                        map.insert(name, lower);
+                    }
+                }
+                i = end + 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    map
+}
+
+fn find_top_level_array<'a>(json: &'a str, target_key: &str) -> Option<&'a str> {
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    let mut obj_depth: i32 = 0;
+    let mut arr_depth: i32 = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let (s, next) = read_json_string(json, i)?;
+                i = next;
+                if obj_depth == 1 && arr_depth == 0 {
+                    let after_ws = skip_ws(bytes, i);
+                    if after_ws < bytes.len() && bytes[after_ws] == b':' {
+                        let val_start = skip_ws(bytes, after_ws + 1);
+                        if s == target_key && val_start < bytes.len() && bytes[val_start] == b'[' {
+                            let end = find_matching_delim(json, val_start, b'[', b']')?;
+                            return Some(&json[val_start + 1..end]);
+                        }
+                        i = after_ws + 1;
+                    }
+                }
+            }
+            b'{' => {
+                obj_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                obj_depth -= 1;
+                i += 1;
+            }
+            b'[' => {
+                arr_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                arr_depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn find_matching_delim(s: &str, start: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let (_, next) = read_json_string(s, i)?;
+                i = next;
+            }
+            b if b == open => {
+                depth += 1;
+                i += 1;
+            }
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_json_string(s: &str, quote_start: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(quote_start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = quote_start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    other => out.push(other as char),
+                }
+                i += 1;
+            }
+            b'"' => return Some((out, i + 1)),
+            _ => {
+                let ch = s[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| x.to_string()).collect()
+    }
+
     #[test]
-    fn parses_github_tag_name() {
-        let sample = r#"{"url":"https://api.github.com","tag_name": "v2.7.1","draft":false}"#;
-        assert_eq!(extract_tag_name(sample).as_deref(), Some("v2.7.1"));
+    fn parses_update_args() {
+        assert_eq!(
+            parse_update_args(&s(&[])).unwrap(),
+            UpdateArgs {
+                scope: "all".into(),
+                latest: false
+            }
+        );
+        assert_eq!(
+            parse_update_args(&s(&["rust", "--latest"])).unwrap(),
+            UpdateArgs {
+                scope: "rust".into(),
+                latest: true
+            }
+        );
+        assert_eq!(
+            parse_update_args(&s(&["--latest", "ts"])).unwrap(),
+            UpdateArgs {
+                scope: "ts".into(),
+                latest: true
+            }
+        );
+        assert!(parse_update_args(&s(&["--bogus"])).is_err());
+        assert!(parse_update_args(&s(&["python"])).is_err());
+    }
+
+    #[test]
+    fn parses_github_release_tag_and_asset_digests() {
+        let sample = r#"{
+            "url": "https://api.github.com",
+            "author": {"name": "wrong-name", "tag_name": "wrong-tag"},
+            "tag_name": "v2.7.1",
+            "assets": [
+                {
+                    "uploader": {"name": "bot"},
+                    "digest": "sha256:417a77cbc04ad9f10eb24821d1a8f0dce092b093880c4b792d82a4248575b460",
+                    "name": "mbx-aarch64-apple-darwin.tar.gz"
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "digest": null
+                }
+            ]
+        }"#;
+        let info = parse_release_json(sample).unwrap();
+        assert_eq!(info.tag, "v2.7.1");
+        assert_eq!(
+            info.asset_digests
+                .get("mbx-aarch64-apple-darwin.tar.gz")
+                .map(String::as_str),
+            Some("417a77cbc04ad9f10eb24821d1a8f0dce092b093880c4b792d82a4248575b460")
+        );
+        assert!(!info.asset_digests.contains_key("SHA256SUMS"));
     }
 
     #[test]

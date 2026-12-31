@@ -2,7 +2,7 @@
 
 A lightweight, zero-dependency build orchestrator that routes each build phase to the fastest tool for the job — primary support for **Rust**, with **experimental** support for **TypeScript** and **C / C++** — and automatic safe fallbacks to standard toolchains.
 
-> **Transparency note:** Tachyon is **not** a new compiler. It is a thin (~2 ms startup) Rust CLI orchestrator over independent open-source compilers and caches (all MIT / Apache-2.0). `tach` never bundles or redistributes their binaries in this repository; `tach update` fetches official releases directly from each upstream project's GitHub Releases and prints which backend ran on every command.
+> **Transparency note:** Tachyon is **not** a new compiler. It is a thin (~2 ms startup) Rust CLI orchestrator over independent open-source compilers and caches (all MIT / Apache-2.0). `tach` never bundles or redistributes their binaries in this repository; `tach update` fetches **pinned** official releases from each upstream project's GitHub Releases, verifies every download against hardcoded **SHA-256 checksums** in [`src/pins.rs`](src/pins.rs) (pass `--latest` to opt into upstream latest, still verified against GitHub's asset digest), and prints which backend ran on every command.
 
 ---
 
@@ -12,12 +12,13 @@ A lightweight, zero-dependency build orchestrator that routes each build phase t
 # 1. Install `tach` into ~/.cargo/bin (pure Rust std, zero dependencies)
 cargo install --path .
 
-# 2. Pull prebuilt tools from upstream GitHub Releases (all optional)
-tach update              # pulls Rust + TypeScript + C/C++ tools
-# or selectively:
+# 2. Pull pinned, SHA-256-verified prebuilt tools from upstream GitHub Releases (all optional)
+tach update              # installs pinned versions verified against src/pins.rs
+# or selectively / opt into upstream latest (still SHA-256 verified):
 tach update rust         # Blaze, mbx, Forge (+ Wild & mold on Linux)
 tach update ts           # ftl-ts (TypeScript checker, experimental)
 tach update cpp          # ftlc (C23/C++23 compiler, experimental)
+tach update --latest     # pull latest GitHub releases (verified via GitHub asset digests)
 
 # 3. Verify detected tools, linkers, toolchains, and disk space
 tach doctor
