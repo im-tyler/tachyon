@@ -1,52 +1,63 @@
 # Tachyon (`tach`)
 
-A lightweight, zero-dependency Rust build orchestrator that routes each build phase to the fastest tool for the job — unifying **[Blaze](https://github.com/indexable-inc/blaze)**, **[mbx](https://github.com/jdx/mr-boxington)**, **[Forge](https://github.com/0xtlt/forge)**, **[Wild](https://github.com/wild-linker/wild)** / **[mold](https://github.com/rui314/mold)**, and stock **Cargo/LLVM** behind one simple CLI (`tach`).
+A lightweight, zero-dependency build orchestrator that routes each build phase to the fastest tool for the job across the three slowest-compiling languages — **Rust**, **TypeScript**, and **C / C++** — with automatic safe fallbacks to standard toolchains.
 
-> **Note:** Tachyon is **not** a new compiler. It is a thin, fast (~2 ms startup) Rust CLI wrapper over existing open-source tools (all MIT / Apache-2.0) designed for large Rust codebases, multi-worktree setups, and AI coding agents.
+> **Transparency note:** Tachyon is **not** a new compiler. It is a thin (~2 ms startup) Rust CLI orchestrator over independent open-source compilers and caches (all MIT / Apache-2.0). `tach` never bundles or redistributes their binaries in this repository; `tach update` fetches official releases directly from each upstream project's GitHub Releases and prints which backend ran on every command.
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Install `tach` into ~/.cargo/bin
+# 1. Install `tach` into ~/.cargo/bin (pure Rust std, zero dependencies)
 cargo install --path .
 
-# 2. Pull the latest Blaze, mbx, Forge (+ Wild & mold on Linux) into .tools/
-tach update
+# 2. Pull prebuilt tools from upstream GitHub Releases (all optional)
+tach update              # pulls Rust + TypeScript + C/C++ tools
+# or selectively:
+tach update rust         # Blaze, mbx, Forge (+ Wild & mold on Linux)
+tach update ts           # ftl-ts (TypeScript checker)
+tach update cpp          # ftlc (C23/C++23 compiler)
 
-# 3. Verify detected tools, linker, toolchains, and disk space
+# 3. Verify detected tools, linkers, toolchains, and disk space
 tach doctor
 
-# 4. Use `tach` in any Rust workspace
-tach check              # Sub-second checks via Blaze (auto-caches fallback -> mbx until Blaze updates)
-tach build              # Debug build via mbx (13x worktree cache + line-tables-only by default)
-tach test               # Debug tests via mbx (or Forge with `--release`)
-tach release            # 2x faster optimized build via Forge (zero LLVM)
-tach ship               # Verified shipping release via stock cargo + LLVM
-tach bench <subcmd>     # Time any subcommand
+# 4. Run the same commands in Rust, TypeScript, or C/C++ repos
+tach check               # Sub-second check with automatic cached fallback
+tach build               # Fast dev build (worktree-cached)
+tach test                # Fast tests
+tach release             # Fast optimized build
+tach ship                # Verified production build via official toolchain
+tach bench <subcmd>      # Time any subcommand
 ```
 
-### Command Routing
+---
 
-| Command | Backend | Why |
-|---|---|---|
-| `tach check` | **Blaze** → auto-fallback to **mbx** | Sub-second incremental checks; caches unsupported repos per Blaze version so fallback is instant |
-| `tach build` | **mbx** (`line-tables-only` debug by default) | 100% real `rustc`, 13× second-worktree speed, ~42% smaller artifacts (`--full-debug` for full DWARF) |
-| `tach test` | **mbx** (debug) / **Forge** (`--release`) | Fast shared worktree tests; release tests without LLVM wait |
-| `tach release` | **Forge** (auto-selects compatible Rust toolchain) | 2× faster cold releases, 42% smaller binary (`--llvm` to override) |
-| `tach ship` | **stock `cargo build --release` (LLVM)** | Final verified production binaries with zero alternative-backend risk |
+## Language Routing (Auto-Detected)
+
+`tach` detects the language from explicit source file arguments (`.rs`, `.ts`/`.tsx`, `.c`/`.cpp`) or the nearest `Cargo.toml`, `tsconfig.json`, `CMakeLists.txt`, or `Makefile` (override anytime with `--lang rust|ts|cpp` or `TACH_LANG`).
+
+| Language | `tach check` | `tach build` / `tach test` | `tach release` | `tach ship` (production) |
+|---|---|---|---|---|
+| **Rust** (`Cargo.toml`) | **[Blaze](https://github.com/indexable-inc/blaze)** → **[mbx](https://github.com/jdx/mr-boxington)** *(cached)* | **`mbx`** (`line-tables-only` debug + Linux `wild`/`mold`) | **[Forge](https://github.com/0xtlt/forge)** (2× faster, zero LLVM) | **stock `cargo --release` (LLVM)** |
+| **TypeScript** (`tsconfig.json`) | **[ftl-ts](https://github.com/rysana-os/ftlc/blob/main/ts/readme.md)** `--noEmit` → **[tsgo](https://github.com/microsoft/typescript-go)** → **[bun check](https://github.com/oven-sh/bun)** (1.5+) → `tsc` *(cached)* | **`tsgo`** → **`tsc`** *(opt-in `--ftl`)* / `bun test` | **`tsgo`** → **`tsc`** | **`tsgo`** / **`tsc`** (official emit) |
+| **C / C++** (`.c`/`.cpp`, `CMakeLists.txt`, `Makefile`) | **[ftlc](https://github.com/rysana-os/ftlc)** (direct files) → `clang`/`gcc` `-fsyntax-only` | **`mbx exec`** + `clang`/`gcc` *(opt-in `--ftl` for `ftlc`)* | **`mbx exec`** + `clang`/`gcc` | **`clang`/`gcc`** (`-O2`+) |
+
+### Why these defaults?
+- **Rust:** `Blaze` checks 350k+ LOC in `0.67 s`; `mbx` cuts fresh worktrees `13×` using real `rustc`; `Forge` cuts release builds `2×` with 5,302/5,302 tests passing; `tach ship` keeps LLVM for final shipping artifacts.
+- **TypeScript:** `ftl-ts` is 2–5× faster than `bun check` on `--noEmit` and uses clean exit codes (`2` = real TS errors vs `1`/`70` = unsupported feature), making automatic fallback surgical. Emit stays on official `tsgo`/`tsc` since `ftl-ts` emit is beta.
+- **C / C++:** `ftlc` is ~40× faster on standalone all-source C23/C++23 compiles, but deliberately skips `.a`/`.so` linking and macOS `-framework`. For real CMake/Make projects, `mbx exec` + `clang`/`gcc` caches every C/C++ object across worktrees with 100% compatibility, while `ftlc` handles fast direct compiles and `--ftl` opt-in.
 
 ### Cross-Platform Fast Linkers
 
 - **macOS (Apple Silicon):** Uses Apple's fast native `ld-prime` (~0.7 s on a 387k-line crate).
-- **Linux (`x86_64` / `aarch64`):** `tach update` pulls both **`wild`** and **`mold`**. `tach` automatically injects `-C link-arg=-fuse-ld=wild` (preferred — purpose-built for Rust), falling back to **`mold`** (battle-tested on complex C/C++ deps), then **`lld`**, without overriding custom `RUSTFLAGS`. Override anytime with `TACH_LINKER=wild|mold|lld|default`.
+- **Linux (`x86_64` / `aarch64`):** `tach update rust` pulls both **[Wild](https://github.com/wild-linker/wild)** and **[mold](https://github.com/rui314/mold)**. `tach` automatically injects `-C link-arg=-fuse-ld=wild` (preferred for Rust), falling back to `mold`, then `lld`, without overriding custom `RUSTFLAGS`. Override anytime via `TACH_LINKER=wild|mold|lld|default`.
 
 ---
 
-## Real-World Benchmarks (387k-Line Single Crate, Apple M4)
+## Real-World Benchmarks (387k-Line Rust Crate, Apple M4)
 
-Measured Dec 2026 on an Apple M4 (10 cores, 24 GB) against a 387k-line Rust database engine (`nucleus`, `--lib --bin nucleus`, 316 dependencies including `tokio`, `sqlparser`, `pgwire`, `aws-lc-sys`, `zstd`, `mimalloc`). All scratch targets and caches were wiped between runs.
+Measured Dec 2026 on an Apple M4 (10 cores, 24 GB) against a 387k-line Rust database engine (`nucleus`, `--lib --bin nucleus`, 316 deps including `tokio`, `sqlparser`, `pgwire`, `aws-lc-sys`, `zstd`, `mimalloc`). All scratch targets and caches were wiped between runs.
 
 | Scenario | Standard (`cargo`) | Tachyon (`tach`) | Result |
 |---|---:|---:|---|
@@ -68,39 +79,31 @@ Measured Dec 2026 on an Apple M4 (10 cores, 24 GB) against a 387k-line Rust data
 
 ---
 
-## Landscape Survey (Dec 2026)
+## Upstream Projects & Credits
 
-LOC counts exclude blank lines, comments, and separate test/benchmark directories (measured directly from upstream repos):
+Tachyon stands on the shoulders of these open-source projects — all credit for the underlying compilers, caches, and linkers belongs to their authors:
 
-| Project | Repo | Lang | License | Code LOC | Role |
-|---|---|---|---|---:|---|
-| **Blaze** | [indexable-inc/blaze](https://github.com/indexable-inc/blaze) | Zig | MIT / Apache-2.0 | 426k | Clean-slate compiler, per-item cache, lazy JIT (`0.67 s` checks on 350k LOC) |
-| **Forge** | [0xtlt/forge](https://github.com/0xtlt/forge) | Rust | MIT / Apache-2.0 | 424k | Non-LLVM `rustc` backend + shared CoW crate/C store (`2×` faster releases) |
-| **mr-boxington (`mbx`)** | [jdx/mr-boxington](https://github.com/jdx/mr-boxington) | Rust | MIT | 129k | Shared worktree + C-lib cache with disk budget (`13×` fresh worktrees) |
-| **Wild** | [wild-linker/wild](https://github.com/wild-linker/wild) | Rust | MIT / Apache-2.0 | 100k | Fast Rust-native Linux linker (incremental linking in progress) |
-| **mold** | [rui314/mold](https://github.com/rui314/mold) | C++ | MIT | — | Battle-tested high-speed linker (Linux / macOS / Windows) |
-| **rustd** | [DioxusLabs/rustd](https://github.com/DioxusLabs/rustd) | Rust | MIT / Apache-2.0 | 71k | Prototype daemon on `rust-analyzer` (skips borrowck; no prebuilt binary) |
-| **Flint** | [Ataraxy-Labs/flint](https://github.com/Ataraxy-Labs/flint) | Rust | MIT | 122k | Forge-derived backend + store |
-| **Whizzler** | [WhizzleWhizzle/whizzler](https://github.com/WhizzleWhizzle/whizzler) | Rust | Apache-2.0 | 666k | Non-LLVM backend + daemon + store |
-| **lust-lang** | [t3dotgg/lust-lang](https://github.com/t3dotgg/lust-lang) | Rust | MIT | 267k | Incremental compiler for a Rust subset (no `async`/`unsafe`) |
-
----
-
-## Honest Trade-Offs
-
-- **Blaze compatibility:** Release `v0.20261222.2` blocks on `aws-lc-sys`'s `--include=` C flag (already fixed upstream on Blaze `main` in PR `#5766`, awaiting the next release tarball). `tach check` automatically caches that failure per workspace and routes straight to `mbx` until `tach update` pulls a newer Blaze.
-- **Forge vs LLVM runtime speed:** Forge passed 5,302/5,302 unit tests in release mode, but `tach ship` intentionally stays on stock LLVM for final production releases and runtime microbenchmarks.
-- **Single-crate monoliths:** No external cache eliminates recompiling a single 387k-line crate on edits — splitting leaf subsystems into smaller workspace crates (< 25–40k LOC) multiplies every tool in this stack.
+| Project | Author / Org | License | Role in `tach` |
+|---|---|---|---|
+| [Blaze](https://github.com/indexable-inc/blaze) | Indexable, Inc. | MIT / Apache-2.0 | Sub-second Rust checks |
+| [mr-boxington (`mbx`)](https://github.com/jdx/mr-boxington) | Jeff Dickey (`jdx`) | MIT | Shared Rust & C/C++ worktree cache + disk GC |
+| [Forge](https://github.com/0xtlt/forge) | `0xtlt` & contributors | MIT / Apache-2.0 | Fast non-LLVM Rust release codegen |
+| [Wild](https://github.com/wild-linker/wild) | David Lattimore & contributors | MIT / Apache-2.0 | Primary fast Linux linker for Rust |
+| [mold](https://github.com/rui314/mold) | Rui Ueyama | MIT | Fallback fast Linux linker |
+| [FTLC & FTL TS](https://github.com/rysana-os/ftlc) | Rysana, Inc. | MIT (portions Apache-2.0) | Fast TypeScript checking (`ftl-ts`) and fast C23/C++23 compiles (`ftlc`) |
+| [typescript-go (`tsgo`)](https://github.com/microsoft/typescript-go) | Microsoft | Apache-2.0 | Official native TypeScript 7 fallback & emit |
+| [Bun](https://github.com/oven-sh/bun) | Oven | MIT | TypeScript `bun check` fallback & fast test runner |
 
 ---
 
 ## Environment Overrides
 
-- `TACH_BLAZE`, `TACH_MBX`, `TACH_FORGE` — explicit binary paths
+- `TACH_LANG=rust|ts|cpp` (or `--lang`) — override project language detection
+- `TACH_BLAZE`, `TACH_MBX`, `TACH_FORGE`, `TACH_FTL_TS`, `TACH_FTLC`, `TACH_TSGO`, `TACH_BUN`, `TACH_TSC` — explicit binary paths
 - `TACH_LINKER=wild|mold|lld|default` — override automatic linker selection
-- `TACH_NO_FALLBACK=1` — disable automatic Blaze → `mbx` fallback on `tach check`
+- `TACH_NO_FALLBACK=1` — disable automatic fallback on `Blaze`, `ftl-ts`, and `ftlc`
 - `CARGO_PROFILE_DEV_DEBUG` — overrides `tach build`'s default `line-tables-only`
 
 ## License
 
-Dual-licensed under **MIT** or **Apache-2.0** (matching the Rust ecosystem and upstream tools it orchestrates).
+Dual-licensed under **MIT** or **Apache-2.0**.

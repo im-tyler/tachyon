@@ -1,7 +1,10 @@
 mod cache;
+mod cpp;
+mod detect;
 mod linker;
 mod router;
 mod tools;
+mod ts;
 mod update;
 
 use std::env;
@@ -10,15 +13,24 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use cache::{clear_blaze_skip, find_workspace_root, is_blaze_skipped, list_blaze_skips, record_blaze_skip};
+use cache::{clear_skip, find_workspace_root, is_skipped, list_skips, record_skip};
+use detect::{Lang, detect_lang, extract_lang_flag};
 use linker::{apply_fast_linker, detect_fast_linker};
 use router::{has_cargo_only_check_flags, has_power_flag, is_blaze_unsupported_error};
-use tools::{ToolPaths, list_rustup_toolchains, pick_forge_toolchain, tool_version};
+use tools::{
+    ToolPaths, bun_supports_check, list_rustup_toolchains, pick_forge_toolchain, tool_version,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if raw_args.is_empty() {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+
+    let (forced_lang, args) = extract_lang_flag(&raw_args);
     if args.is_empty() {
         print_help();
         return ExitCode::SUCCESS;
@@ -33,18 +45,18 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "-V" | "--version" => {
-            println!("tach {VERSION} (Tachyon Rust build orchestrator)");
+            println!("tach {VERSION} (Tachyon multi-language build orchestrator)");
             ExitCode::SUCCESS
         }
         "doctor" => run_doctor(),
         "setup" => run_setup(),
-        "update" => update::run_update(),
-        "check" => run_check(rest),
-        "build" => run_build(rest),
-        "test" => run_test(rest),
-        "release" => run_release(rest),
-        "ship" => run_ship(rest),
-        "bench" => run_bench(rest),
+        "update" => update::run_update(rest),
+        "check" => dispatch_check(rest, forced_lang),
+        "build" => dispatch_build(rest, forced_lang),
+        "test" => dispatch_test(rest, forced_lang),
+        "release" => dispatch_release(rest, forced_lang),
+        "ship" => dispatch_ship(rest, forced_lang),
+        "bench" => run_bench(rest, forced_lang),
         other => {
             let paths = ToolPaths::discover();
             let mut full_args = Vec::with_capacity(args.len());
@@ -58,28 +70,78 @@ fn main() -> ExitCode {
 fn print_help() {
     println!(
         "\
-tach {VERSION} — Tachyon Rust build orchestrator (Blaze + mbx + Forge + Cargo/LLVM)
+tach {VERSION} — Tachyon build orchestrator for Rust, TypeScript, and C/C++
 
 USAGE:
-  tach check [--cargo] [--retry-blaze] [ARGS...]   Sub-second check via Blaze (cached fallback -> mbx)
-  tach build [--full-debug] [ARGS...]              Debug build via mbx (line-tables-only by default)
-  tach test [--release] [ARGS...]                  Tests via mbx (or Forge with --release)
-  tach release [--llvm] [ARGS...]                  2x faster optimized build via Forge (zero LLVM)
-  tach ship [ARGS...]                              Verified shipping release via stock cargo + LLVM
-  tach bench <SUBCMD> [ARGS...]                    Run any tach subcommand and print wall time
-  tach update                                      Download latest Blaze, mbx, and Forge releases
-  tach doctor                                      Inspect tools, linkers, skip-cache, and disk
-  tach setup                                       Print global install & mbx setup steps
+  tach check [ARGS...]                 Fast type-check (Rust: Blaze->mbx | TS: ftl-ts->tsgo/bun/tsc | C/C++: ftlc->clang)
+  tach build [ARGS...]                 Fast dev build  (Rust: mbx line-tables | TS: tsgo/tsc | C/C++: mbx exec / --ftl)
+  tach test [ARGS...]                  Run tests       (Rust: mbx or Forge --release | TS: bun/npm test)
+  tach release [ARGS...]               Fast optimized  (Rust: Forge zero-LLVM | TS: tsgo/tsc | C/C++: mbx exec)
+  tach ship [ARGS...]                  Verified ship   (Rust: cargo+LLVM | TS: tsgo/tsc | C/C++: clang/gcc)
+  tach bench <SUBCMD> [ARGS...]        Run any subcommand and print wall time
+  tach update [all|rust|ts|cpp]        Pull latest Blaze, mbx, Forge, Wild/mold, ftl-ts, and ftlc
+  tach doctor                          Inspect detected tools, linkers, skip-cache, and disk
+  tach setup                           Print global install & mbx setup steps
 
-ENV OVERRIDES:
-  TACH_BLAZE, TACH_MBX, TACH_FORGE   Explicit binary paths
-  TACH_LINKER=wild|mold|lld|default  Force or disable fast linker injection (auto wild->mold->lld on Linux)
-  TACH_NO_FALLBACK=1                 Disable automatic Blaze -> mbx fallback on `tach check`"
+GLOBAL FLAGS & ENV:
+  --lang rust|ts|cpp (or TACH_LANG)    Override project language auto-detection
+  TACH_LINKER=wild|mold|lld|default    Override fast linker injection (auto wild->mold->lld on Linux)
+  TACH_NO_FALLBACK=1                   Disable automatic Blaze / ftl-ts / ftlc fallback
+  TACH_BLAZE, TACH_MBX, TACH_FORGE, TACH_FTL_TS, TACH_FTLC   Explicit binary paths"
     );
 }
 
-fn run_check(args: &[String]) -> ExitCode {
+fn current_lang(args: &[String], forced: Option<Lang>) -> Lang {
+    let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    detect_lang(&cwd, args, forced)
+}
+
+fn dispatch_check(args: &[String], forced: Option<Lang>) -> ExitCode {
     let paths = ToolPaths::discover();
+    match current_lang(args, forced) {
+        Lang::Rust => run_rust_check(&paths, args),
+        Lang::TypeScript => ts::run_ts_check(&paths, args),
+        Lang::Cpp => cpp::run_cpp_check(&paths, args),
+    }
+}
+
+fn dispatch_build(args: &[String], forced: Option<Lang>) -> ExitCode {
+    let paths = ToolPaths::discover();
+    match current_lang(args, forced) {
+        Lang::Rust => run_rust_build(&paths, args),
+        Lang::TypeScript => ts::run_ts_build(&paths, args, false),
+        Lang::Cpp => cpp::run_cpp_build(&paths, args, false, false),
+    }
+}
+
+fn dispatch_test(args: &[String], forced: Option<Lang>) -> ExitCode {
+    let paths = ToolPaths::discover();
+    match current_lang(args, forced) {
+        Lang::Rust => run_rust_test(&paths, args),
+        Lang::TypeScript => ts::run_ts_test(&paths, args),
+        Lang::Cpp => cpp::run_cpp_build(&paths, args, false, false),
+    }
+}
+
+fn dispatch_release(args: &[String], forced: Option<Lang>) -> ExitCode {
+    let paths = ToolPaths::discover();
+    match current_lang(args, forced) {
+        Lang::Rust => run_rust_release(&paths, args),
+        Lang::TypeScript => ts::run_ts_build(&paths, args, false),
+        Lang::Cpp => cpp::run_cpp_build(&paths, args, true, false),
+    }
+}
+
+fn dispatch_ship(args: &[String], forced: Option<Lang>) -> ExitCode {
+    let paths = ToolPaths::discover();
+    match current_lang(args, forced) {
+        Lang::Rust => run_rust_ship(&paths, args),
+        Lang::TypeScript => ts::run_ts_build(&paths, args, true),
+        Lang::Cpp => cpp::run_cpp_build(&paths, args, true, true),
+    }
+}
+
+fn run_rust_check(paths: &ToolPaths, args: &[String]) -> ExitCode {
     let force_cargo = args.iter().any(|a| a == "--cargo");
     let retry_blaze = args.iter().any(|a| a == "--retry-blaze");
     let clean_args: Vec<String> = args
@@ -94,14 +156,14 @@ fn run_check(args: &[String]) -> ExitCode {
         }
         let mut cargs = vec!["check".to_string()];
         cargs.extend(clean_args);
-        return run_mbx_or_cargo(&paths, &cargs, false, false);
+        return run_mbx_or_cargo(paths, &cargs, false, false);
     }
 
     let Some(blaze) = &paths.blaze else {
         eprintln!("[tach] blaze not found -> mbx check");
         let mut cargs = vec!["check".to_string()];
         cargs.extend(clean_args);
-        return run_mbx_or_cargo(&paths, &cargs, false, false);
+        return run_mbx_or_cargo(paths, &cargs, false, false);
     };
 
     let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
@@ -109,14 +171,14 @@ fn run_check(args: &[String]) -> ExitCode {
     let blaze_ver = tool_version(blaze);
 
     if retry_blaze {
-        clear_blaze_skip(&ws_root);
-    } else if is_blaze_skipped(&ws_root, &blaze_ver) {
+        clear_skip("blaze", &ws_root);
+    } else if is_skipped("blaze", &ws_root, &blaze_ver) {
         eprintln!(
             "[tach] skipping blaze (cached unsupported for {blaze_ver}; pass --retry-blaze to re-test) -> mbx check"
         );
         let mut cargs = vec!["check".to_string()];
         cargs.extend(clean_args);
-        return run_mbx_or_cargo(&paths, &cargs, false, false);
+        return run_mbx_or_cargo(paths, &cargs, false, false);
     }
 
     let t0 = Instant::now();
@@ -140,14 +202,14 @@ fn run_check(args: &[String]) -> ExitCode {
             );
             let no_fallback = env::var("TACH_NO_FALLBACK").as_deref() == Ok("1");
             if !no_fallback && is_blaze_unsupported_error(&combined) {
-                record_blaze_skip(&ws_root, &blaze_ver);
+                record_skip("blaze", &ws_root, &blaze_ver);
                 eprintln!(
                     "[tach] blaze hit unsupported crate/build-script ({:.2}s, cached until blaze updates) -> falling back to mbx check",
                     t0.elapsed().as_secs_f64()
                 );
                 let mut cargs = vec!["check".to_string()];
                 cargs.extend(clean_args);
-                return run_mbx_or_cargo(&paths, &cargs, false, false);
+                return run_mbx_or_cargo(paths, &cargs, false, false);
             }
             let _ = io::stdout().write_all(&out.stdout);
             let _ = io::stderr().write_all(&out.stderr);
@@ -157,13 +219,12 @@ fn run_check(args: &[String]) -> ExitCode {
             eprintln!("[tach] failed to launch blaze ({e}) -> mbx check");
             let mut cargs = vec!["check".to_string()];
             cargs.extend(clean_args);
-            run_mbx_or_cargo(&paths, &cargs, false, false)
+            run_mbx_or_cargo(paths, &cargs, false, false)
         }
     }
 }
 
-fn run_build(args: &[String]) -> ExitCode {
-    let paths = ToolPaths::discover();
+fn run_rust_build(paths: &ToolPaths, args: &[String]) -> ExitCode {
     let full_debug = args.iter().any(|a| a == "--full-debug");
     let is_release = args.iter().any(|a| a == "--release" || a == "-r");
     let mut cargs = vec!["build".to_string()];
@@ -173,14 +234,13 @@ fn run_build(args: &[String]) -> ExitCode {
             .cloned(),
     );
     let fast_debug = !full_debug && !is_release;
-    run_mbx_or_cargo(&paths, &cargs, true, fast_debug)
+    run_mbx_or_cargo(paths, &cargs, true, fast_debug)
 }
 
-fn run_test(args: &[String]) -> ExitCode {
-    let paths = ToolPaths::discover();
+fn run_rust_test(paths: &ToolPaths, args: &[String]) -> ExitCode {
     let is_release = args.iter().any(|a| a == "--release" || a == "-r");
     if is_release && paths.forge.is_some() {
-        return run_forge(&paths, "test", args);
+        return run_forge(paths, "test", args);
     }
     let full_debug = args.iter().any(|a| a == "--full-debug");
     let mut cargs = vec!["test".to_string()];
@@ -189,27 +249,25 @@ fn run_test(args: &[String]) -> ExitCode {
             .filter(|a| a.as_str() != "--full-debug")
             .cloned(),
     );
-    run_mbx_or_cargo(&paths, &cargs, true, !full_debug && !is_release)
+    run_mbx_or_cargo(paths, &cargs, true, !full_debug && !is_release)
 }
 
-fn run_release(args: &[String]) -> ExitCode {
-    let paths = ToolPaths::discover();
+fn run_rust_release(paths: &ToolPaths, args: &[String]) -> ExitCode {
     if paths.forge.is_none() {
         eprintln!("[tach] forge not found -> mbx build --release");
         let mut cargs = vec!["build".to_string(), "--release".to_string()];
         cargs.extend_from_slice(args);
-        return run_mbx_or_cargo(&paths, &cargs, true, false);
+        return run_mbx_or_cargo(paths, &cargs, true, false);
     }
     let mut fargs = Vec::with_capacity(args.len() + 1);
     if !args.iter().any(|a| a == "--release" || a == "-r") {
         fargs.push("--release".to_string());
     }
     fargs.extend_from_slice(args);
-    run_forge(&paths, "build", &fargs)
+    run_forge(paths, "build", &fargs)
 }
 
-fn run_ship(args: &[String]) -> ExitCode {
-    let paths = ToolPaths::discover();
+fn run_rust_ship(paths: &ToolPaths, args: &[String]) -> ExitCode {
     let t0 = Instant::now();
     eprintln!("[tach] ship -> stock cargo build --release (LLVM)");
     let mut cmd = Command::new(&paths.cargo);
@@ -222,25 +280,27 @@ fn run_ship(args: &[String]) -> ExitCode {
     finish_status("cargo --release (LLVM)", cmd.status(), t0)
 }
 
-fn run_bench(args: &[String]) -> ExitCode {
+fn run_bench(args: &[String], forced: Option<Lang>) -> ExitCode {
     if args.is_empty() {
         eprintln!("usage: tach bench <check|build|test|release|ship> [ARGS...]");
         return ExitCode::from(2);
     }
+    let lang = current_lang(&args[1..], forced);
     let t0 = Instant::now();
     let code = match args[0].as_str() {
-        "check" => run_check(&args[1..]),
-        "build" => run_build(&args[1..]),
-        "test" => run_test(&args[1..]),
-        "release" => run_release(&args[1..]),
-        "ship" => run_ship(&args[1..]),
+        "check" => dispatch_check(&args[1..], Some(lang)),
+        "build" => dispatch_build(&args[1..], Some(lang)),
+        "test" => dispatch_test(&args[1..], Some(lang)),
+        "release" => dispatch_release(&args[1..], Some(lang)),
+        "ship" => dispatch_ship(&args[1..], Some(lang)),
         other => {
             eprintln!("tach bench: unknown subcommand `{other}`");
             return ExitCode::from(2);
         }
     };
     eprintln!(
-        "[tach bench] total wall time: {:.2}s",
+        "[tach bench] ({}) total wall time: {:.2}s",
+        lang.label(),
         t0.elapsed().as_secs_f64()
     );
     code
@@ -338,8 +398,14 @@ fn exit_code_from_status(code: Option<i32>) -> ExitCode {
 
 fn run_doctor() -> ExitCode {
     let paths = ToolPaths::discover();
-    println!("Tachyon (`tach`) v{VERSION} doctor\n");
+    let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let detected = detect_lang(&cwd, &[], None);
+    println!(
+        "Tachyon (`tach`) v{VERSION} doctor (detected cwd lang: {})\n",
+        detected.label()
+    );
 
+    println!("Rust:");
     print_tool("blaze  ", paths.blaze.as_deref());
     print_tool("mbx    ", paths.mbx.as_deref());
     print_tool("forge  ", paths.forge.as_deref());
@@ -352,24 +418,57 @@ fn run_doctor() -> ExitCode {
         );
     }
     print_tool("cargo  ", Some(&paths.cargo));
-
     if cfg!(target_os = "linux") {
         match detect_fast_linker() {
             Some(l) => println!("  [ok]   linker  -> {} ({})", l.name, l.path.display()),
-            None => println!("  [hint] linker  -> default GNU ld (run `tach update` to pull `wild` + `mold`)"),
+            None => println!(
+                "  [hint] linker  -> default GNU ld (run `tach update rust` for `wild` + `mold`)"
+            ),
         }
     } else if cfg!(target_os = "macos") {
         match detect_fast_linker() {
-            Some(l) => println!("  [ok]   linker  -> {} ({}, via TACH_LINKER)", l.name, l.path.display()),
+            Some(l) => println!(
+                "  [ok]   linker  -> {} ({}, via TACH_LINKER)",
+                l.name,
+                l.path.display()
+            ),
             None => println!("  [ok]   linker  -> Apple ld-prime (fast native Mach-O linker)"),
         }
     }
 
-    let skips = list_blaze_skips();
-    if !skips.is_empty() {
-        println!("\nblaze fallback cache (auto-clears when blaze updates):");
-        for s in skips {
-            println!("  - {s}");
+    println!("\nTypeScript:");
+    print_tool("ftl-ts ", paths.ftl_ts.as_deref());
+    print_tool("tsgo   ", paths.tsgo.as_deref());
+    match &paths.bun {
+        Some(b) => {
+            let check_note = if bun_supports_check(b) {
+                "bun check ok"
+            } else {
+                "upgrade to 1.5+ for `bun check`"
+            };
+            println!(
+                "  [ok]   bun     -> {} ({}, {})",
+                b.display(),
+                tool_version(b),
+                check_note
+            );
+        }
+        None => println!("  [miss] bun     -> not found"),
+    }
+    print_tool("tsc    ", paths.tsc.as_deref());
+
+    println!("\nC / C++:");
+    print_tool("ftlc   ", paths.ftlc.as_deref());
+    print_tool("cc     ", paths.cc.as_deref());
+    print_tool("c++    ", paths.cxx.as_deref());
+
+    for tool in ["blaze", "ftl-ts"] {
+        let skips = list_skips(tool);
+        if !skips.is_empty() {
+            println!("\n{tool} fallback cache (auto-clears on update):");
+            for s in skips {
+                println!("  - {s}");
+            }
         }
     }
 
@@ -394,7 +493,7 @@ fn run_doctor() -> ExitCode {
 fn print_tool(label: &str, path: Option<&Path>) {
     match path {
         Some(p) => println!("  [ok]   {label} -> {} ({})", p.display(), tool_version(p)),
-        None => println!("  [miss] {label} -> not found"),
+        None => println!("  [miss] {label} -> not found (optional)"),
     }
 }
 
@@ -403,11 +502,12 @@ fn run_setup() -> ExitCode {
     println!("Tachyon setup guide:\n");
     println!("1. Install `tach` globally into ~/.cargo/bin:");
     println!("   cargo install --path \"{}\"", env!("CARGO_MANIFEST_DIR"));
-    println!("\n2. Enable mbx globally so plain `cargo` also shares worktree caches:");
+    println!("\n2. Pull prebuilt tools (Rust + TypeScript + C/C++):");
+    println!("   tach update          # or: tach update rust | ts | cpp");
+    println!("\n3. Enable mbx globally so plain `cargo` + rust-analyzer share worktree caches:");
     match &paths.mbx {
-        Some(mbx) => println!("   \"{}\" setup", mbx.display()),
-        None => println!("   brew install jdx/tap/mbx && mbx setup"),
+        Some(mbx) => println!("   \"{}\" setup --yes", mbx.display()),
+        None => println!("   mbx setup --yes"),
     }
-    println!("\n3. On Linux, install `wild` or `mold` — `tach` detects and injects them automatically.");
     ExitCode::SUCCESS
 }

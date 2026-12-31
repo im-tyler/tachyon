@@ -5,11 +5,21 @@ use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct ToolPaths {
+    // Rust
     pub blaze: Option<PathBuf>,
     pub mbx: Option<PathBuf>,
     pub forge: Option<PathBuf>,
     pub forge_home: Option<PathBuf>,
     pub cargo: PathBuf,
+    // TypeScript
+    pub ftl_ts: Option<PathBuf>,
+    pub tsgo: Option<PathBuf>,
+    pub bun: Option<PathBuf>,
+    pub tsc: Option<PathBuf>,
+    // C / C++
+    pub ftlc: Option<PathBuf>,
+    pub cc: Option<PathBuf>,
+    pub cxx: Option<PathBuf>,
 }
 
 impl ToolPaths {
@@ -38,8 +48,35 @@ impl ToolPaths {
         );
 
         let (forge, forge_home) = discover_forge(tools_root.as_deref());
-
         let cargo = find_in_path("cargo").unwrap_or_else(|| PathBuf::from("cargo"));
+
+        let ftl_ts = discover_tool(
+            "TACH_FTL_TS",
+            &[
+                find_in_path("ftl-ts"),
+                home_join(".ftlc/bin/ftl-ts"),
+                tools_root.as_ref().map(|r| r.join("ftlc/ftl-ts")),
+            ],
+        );
+
+        let tsgo = discover_tool("TACH_TSGO", &[find_in_path("tsgo")]);
+        let bun = discover_tool(
+            "TACH_BUN",
+            &[find_in_path("bun"), home_join(".bun/bin/bun")],
+        );
+        let tsc = discover_tool("TACH_TSC", &[find_in_path("tsc")]);
+
+        let ftlc = discover_tool(
+            "TACH_FTLC",
+            &[
+                find_in_path("ftlc"),
+                home_join(".ftlc/bin/ftlc"),
+                tools_root.as_ref().map(|r| r.join("ftlc/ftlc")),
+            ],
+        );
+
+        let cc = find_in_path("clang").or_else(|| find_in_path("gcc")).or_else(|| find_in_path("cc"));
+        let cxx = find_in_path("clang++").or_else(|| find_in_path("g++")).or_else(|| find_in_path("c++"));
 
         Self {
             blaze,
@@ -47,8 +84,47 @@ impl ToolPaths {
             forge,
             forge_home,
             cargo,
+            ftl_ts,
+            tsgo,
+            bun,
+            tsc,
+            ftlc,
+            cc,
+            cxx,
         }
     }
+}
+
+/// Walk up from `start` looking for `node_modules/.bin/<bin>`.
+pub fn find_local_node_bin(start: &Path, bin: &str) -> Option<PathBuf> {
+    let mut cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    loop {
+        let cand = cur.join("node_modules/.bin").join(bin);
+        if is_executable(&cand) {
+            return Some(cand);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// `bun check` was introduced in Bun 1.5.0.
+pub fn bun_supports_check(bun: &Path) -> bool {
+    let ver = tool_version(bun);
+    parse_semver_major_minor(&ver)
+        .map(|(maj, min)| maj > 1 || (maj == 1 && min >= 5))
+        .unwrap_or(false)
+}
+
+fn parse_semver_major_minor(s: &str) -> Option<(u32, u32)> {
+    let token = s.split_whitespace().next()?;
+    let trimmed = token.strip_prefix('v').unwrap_or(token);
+    let mut parts = trimmed.split('.');
+    let maj: u32 = parts.next()?.parse().ok()?;
+    let min: u32 = parts.next()?.parse().ok()?;
+    Some((maj, min))
 }
 
 fn discover_forge(tools_root: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
@@ -63,7 +139,6 @@ fn discover_forge(tools_root: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf
         }
     }
 
-    // Prefer ~/.forge/bin/forge if installed (avoid Foundry's /opt/homebrew/bin/forge)
     if let Some(p) = home_join(".forge/bin/forge")
         && is_executable(&p)
     {
@@ -77,7 +152,6 @@ fn discover_forge(tools_root: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf
         }
     }
 
-    // Check `rforge` on PATH (Forge's Foundry-safe alias)
     if let Some(p) = find_in_path("rforge") {
         let home = env::var("FORGE_HOME")
             .ok()
@@ -86,7 +160,6 @@ fn discover_forge(tools_root: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf
         return (Some(p), home);
     }
 
-    // Only accept `forge` on PATH if its --version identifies Rust Forge (not Foundry)
     if let Some(p) = find_in_path("forge")
         && is_rust_forge(&p)
     {
@@ -112,7 +185,6 @@ fn is_rust_forge(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Find the highest installed rustup toolchain supported by Forge's backend dir.
 pub fn pick_forge_toolchain(forge_home: Option<&Path>) -> Option<String> {
     if let Ok(tc) = env::var("RUSTUP_TOOLCHAIN")
         && !tc.trim().is_empty()
@@ -132,7 +204,6 @@ pub fn pick_forge_toolchain(forge_home: Option<&Path>) -> Option<String> {
         }
     }
 
-    // Also inspect manifest.json for the default backend toolchain (e.g. 1.101.0)
     if let Ok(manifest) = fs::read_to_string(forge_home?.join("manifest.json")) {
         for line in manifest.lines() {
             if let Some(tc) = extract_quoted_version(line)
@@ -144,7 +215,6 @@ pub fn pick_forge_toolchain(forge_home: Option<&Path>) -> Option<String> {
     }
 
     let installed = list_rustup_toolchains();
-    // Match installed toolchains against supported versions, preferring highest numeric version
     let mut matches: Vec<String> = Vec::new();
     for inst in &installed {
         let base = inst.split('-').next().unwrap_or(inst);
@@ -153,7 +223,6 @@ pub fn pick_forge_toolchain(forge_home: Option<&Path>) -> Option<String> {
         }
     }
 
-    // If default backend dylib exists at backend/librustc_codegen_forge.dylib, prefer 1.101.0+
     for pref in ["1.101.0", "1.100.1", "1.99.1"] {
         if installed.iter().any(|i| i.starts_with(pref)) {
             return Some(pref.to_string());
@@ -194,8 +263,13 @@ pub fn tool_version(path: &Path) -> String {
         .output()
         .ok()
         .and_then(|o| {
-            let s = String::from_utf8_lossy(&o.stdout);
-            s.lines().next().map(|l| l.trim().to_string())
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            stdout
+                .lines()
+                .next()
+                .or_else(|| stderr.lines().next())
+                .map(|l| l.trim().to_string())
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string())
@@ -225,7 +299,6 @@ pub fn find_tools_root_or_default() -> PathBuf {
 }
 
 fn find_tools_root() -> Option<PathBuf> {
-    // 1. Alongside compiled executable (e.g. target/release/tach -> ../../.tools)
     if let Ok(exe) = env::current_exe() {
         let mut cur = exe.parent();
         for _ in 0..4 {
@@ -238,7 +311,6 @@ fn find_tools_root() -> Option<PathBuf> {
             }
         }
     }
-    // 2. Compile-time manifest dir
     let manifest_tools = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tools");
     if manifest_tools.is_dir() {
         return Some(manifest_tools);
@@ -290,5 +362,17 @@ fn is_executable(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bun_semver() {
+        assert_eq!(parse_semver_major_minor("1.4.5"), Some((1, 4)));
+        assert_eq!(parse_semver_major_minor("1.5.0"), Some((1, 5)));
+        assert_eq!(parse_semver_major_minor("v2.0.1"), Some((2, 0)));
     }
 }
