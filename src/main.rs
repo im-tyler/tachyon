@@ -20,7 +20,8 @@ use detect::{Lang, detect_lang, extract_lang_flag};
 use linker::{apply_fast_linker, detect_fast_linker};
 use router::{has_cargo_only_check_flags, has_power_flag, is_blaze_unsupported_error};
 use tools::{
-    ToolPaths, bun_supports_check, list_rustup_toolchains, pick_forge_toolchain, tool_version,
+    ToolPaths, bun_supports_check, forge_backends, list_rustup_toolchains, pick_forge_toolchain,
+    tool_version, toolchain_has_forge_backend,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -320,18 +321,46 @@ fn run_forge(paths: &ToolPaths, subcmd: &str, args: &[String]) -> ExitCode {
     if let Some(fh) = &paths.forge_home {
         cmd.env("FORGE_HOME", fh);
     }
+    // Said plainly which compiler does the work: without a rustc Forge
+    // has a backend for, it prints one warning of its own and builds
+    // everything with LLVM, and the speed the README promises is not
+    // there.
     let chosen_tc = pick_forge_toolchain(paths.forge_home.as_deref());
-    if let Some(tc) = &chosen_tc {
-        cmd.env("RUSTUP_TOOLCHAIN", tc);
-        eprintln!("[tach] forge {subcmd} (toolchain {tc}, zero LLVM)");
-    } else {
-        eprintln!("[tach] forge {subcmd}");
-    }
+    let note = match &chosen_tc {
+        Some(tc) => {
+            cmd.env("RUSTUP_TOOLCHAIN", tc);
+            if toolchain_has_forge_backend(tc, paths.forge_home.as_deref()) {
+                format!("(toolchain {tc}, zero LLVM)")
+            } else {
+                format!(
+                    "(toolchain {tc}): LLVM compiles this build; {}",
+                    forge_backend_hint(paths.forge_home.as_deref())
+                )
+            }
+        }
+        None => format!(
+            ": LLVM compiles this build; {}",
+            forge_backend_hint(paths.forge_home.as_deref())
+        ),
+    };
+    eprintln!("[tach] forge {subcmd} {note}");
     apply_fast_linker(&mut cmd);
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     finish_status(&format!("forge {subcmd}"), cmd.status(), t0)
+}
+
+/// Why a Forge build runs on LLVM, and the one line that changes it.
+fn forge_backend_hint(forge_home: Option<&Path>) -> String {
+    let backends = forge_backends(forge_home);
+    match backends.first() {
+        None => "no Forge backend is installed (run `tach update rust`)".to_string(),
+        Some(newest) => format!(
+            "no installed rustc has a Forge backend ({}); `rustup toolchain install {newest}` gives it",
+            backends.join(", ")
+        ),
+    }
 }
 
 fn run_mbx_or_cargo(
@@ -478,12 +507,20 @@ fn run_doctor() -> ExitCode {
     print_tool("mbx    ", paths.mbx.as_deref());
     print_tool("forge  ", paths.forge.as_deref());
     if let Some(fh) = &paths.forge_home {
-        let tc = pick_forge_toolchain(Some(fh)).unwrap_or_else(|| "none matched".to_string());
-        println!(
-            "           FORGE_HOME={} (auto toolchain: {})",
-            fh.display(),
-            tc
-        );
+        let note = match pick_forge_toolchain(Some(fh)) {
+            Some(tc) if toolchain_has_forge_backend(&tc, Some(fh)) => {
+                format!("auto toolchain: {tc}")
+            }
+            Some(tc) => format!(
+                "toolchain {tc} has no Forge backend, so `tach release` compiles with LLVM; {}",
+                forge_backend_hint(Some(fh))
+            ),
+            None => format!(
+                "no rustc with a Forge backend is installed, so `tach release` compiles with LLVM; {}",
+                forge_backend_hint(Some(fh))
+            ),
+        };
+        println!("           FORGE_HOME={} ({note})", fh.display());
     }
     print_tool("cargo  ", Some(&paths.cargo));
     if cfg!(target_os = "linux") {

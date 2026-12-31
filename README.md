@@ -46,6 +46,8 @@ tach bench <subcmd>      # Time any subcommand
 
 ### Why these defaults?
 - **Rust (stable):** `Blaze` checks 350k+ LOC in `0.67 s`; `mbx` cuts fresh worktrees `13×` using real `rustc`; `Forge` cuts release builds `2×` with 5,302/5,302 tests passing; `tach ship` keeps LLVM for final shipping artifacts.
+
+  `tach release` uses Forge's backend only when an installed rustc is one Forge ships a backend for (its `manifest.json` names them). On any other rustc, Forge compiles with LLVM: `tach doctor` and `tach release` both say so and name the `rustup toolchain install` line that changes it.
 - **TypeScript (experimental):** `ftl-ts` is 2–5× faster than `bun check` on `--noEmit` and uses clean exit codes (`2` = real TS errors vs `1`/`70` = unsupported feature), making automatic fallback surgical. Emit stays on official `tsgo`/`tsc` since `ftl-ts` emit is beta. Marked experimental while `ftl-ts` matures (no Windows binary yet) and bundler/test-runner routing (`package.json` scripts, Vitest/Jest vs `bun test`) is still evolving.
 - **C / C++ (experimental):** `ftlc` is ~40× faster on standalone all-source C23/C++23 compiles, but deliberately skips `.a`/`.so` linking and macOS `-framework`. For CMake/Make projects, `mbx exec` + `clang`/`gcc` caches objects across worktrees, while `ftlc` handles fast direct compiles and `--ftl` opt-in. Marked experimental while `ftlc` matures and CMake/Make/`ctest` project integration is still early.
 

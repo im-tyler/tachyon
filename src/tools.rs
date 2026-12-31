@@ -192,59 +192,87 @@ pub fn pick_forge_toolchain(forge_home: Option<&Path>) -> Option<String> {
         return Some(tc);
     }
 
-    let backend_dir = forge_home?.join("backend");
-    let mut supported: Vec<String> = Vec::new();
-    if let Ok(entries) = fs::read_dir(&backend_dir) {
-        for entry in entries.flatten() {
-            if entry.path().is_dir()
-                && let Some(name) = entry.file_name().to_str()
-            {
-                supported.push(name.to_string());
-            }
-        }
-    }
-
-    if let Ok(manifest) = fs::read_to_string(forge_home?.join("manifest.json")) {
-        for line in manifest.lines() {
-            if let Some(tc) = extract_quoted_version(line)
-                && !supported.contains(&tc)
-            {
-                supported.push(tc);
-            }
-        }
-    }
-
     let installed = list_rustup_toolchains();
-    let mut matches: Vec<String> = Vec::new();
-    for inst in &installed {
-        let base = inst.split('-').next().unwrap_or(inst);
-        if supported.iter().any(|s| s == base || inst.starts_with(s)) {
-            matches.push(base.to_string());
-        }
-    }
-
-    for pref in ["1.101.0", "1.100.1", "1.99.1"] {
-        if installed.iter().any(|i| i.starts_with(pref)) {
-            return Some(pref.to_string());
-        }
-    }
-
-    matches.sort();
-    matches.pop()
-}
-
-fn extract_quoted_version(line: &str) -> Option<String> {
-    if !line.contains("rustc") && !line.contains("toolchain") {
-        return None;
-    }
-    for part in line.split('"') {
-        let trimmed = part.trim();
-        if trimmed.starts_with("1.") && trimmed.chars().all(|c| c.is_ascii_digit() || c == '.') {
-            return Some(trimmed.to_string());
+    for candidate in forge_toolchains(forge_home) {
+        if installed
+            .iter()
+            .any(|i| i == &candidate || i.starts_with(&format!("{candidate}-")))
+        {
+            return Some(candidate);
         }
     }
     None
 }
+
+/// True when a toolchain is one Forge has a backend for (by name: a
+/// rustup toolchain `1.100.1-x86_64-unknown-linux-gnu` is `1.100.1`).
+pub fn toolchain_has_forge_backend(toolchain: &str, forge_home: Option<&Path>) -> bool {
+    forge_backends(forge_home)
+        .iter()
+        .any(|b| toolchain == b || toolchain.starts_with(&format!("{b}-")))
+}
+
+/// The rustc versions Forge ships a backend for, newest first and the
+/// nightly last: the version-named directories of its `backend/`.
+pub fn forge_backends(forge_home: Option<&Path>) -> Vec<String> {
+    let mut backends: Vec<(Vec<u64>, String)> = Vec::new();
+    if let Some(dir) = forge_home.map(|h| h.join("backend"))
+        && let Ok(entries) = fs::read_dir(&dir)
+    {
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let version: Vec<u64> = name
+                .split('.')
+                .map(|part| part.parse().unwrap_or(0))
+                .collect();
+            backends.push((version, name));
+        }
+    }
+    // A version sorts above the nightly (whose key is all zeros), the
+    // newest above the older; ties fall back to the name.
+    backends.sort();
+    backends.reverse();
+    backends.into_iter().map(|(_, name)| name).collect()
+}
+
+/// Every toolchain Forge can use, the ones with a backend first; then
+/// any its manifest names (the rustc Forge itself was built with), which
+/// a build may still run with on LLVM.
+fn forge_toolchains(forge_home: Option<&Path>) -> Vec<String> {
+    let mut list = forge_backends(forge_home);
+    if let Some(home) = forge_home
+        && let Ok(manifest) = fs::read_to_string(home.join("manifest.json"))
+    {
+        for line in manifest.lines() {
+            for tc in extract_quoted_versions(line) {
+                if !list.contains(&tc) {
+                    list.push(tc);
+                }
+            }
+        }
+    }
+    list
+}
+
+fn extract_quoted_versions(line: &str) -> Vec<String> {
+    if !line.contains("rustc") && !line.contains("toolchain") {
+        return Vec::new();
+    }
+    line.split('"')
+        .map(str::trim)
+        .filter(|part| {
+            part.starts_with("1.") || part.starts_with("nightly-")
+        })
+        .filter(|part| {
+            part.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 
 pub fn list_rustup_toolchains() -> Vec<String> {
     let out = match Command::new("rustup").args(["toolchain", "list"]).output() {
@@ -294,11 +322,27 @@ pub fn find_tools_root_opt() -> Option<PathBuf> {
     find_tools_root()
 }
 
+/// Where `tach update` installs when nothing stands yet.
 pub fn find_tools_root_or_default() -> PathBuf {
-    find_tools_root().unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tools"))
+    if let Some(root) = find_tools_root() {
+        return root;
+    }
+    compiled_checkout_tools().unwrap_or_else(user_tools_root)
 }
 
+/// Where the tools are, in order: `$TACH_TOOLS_DIR` if it names a
+/// directory; a `.tools` directory beside the running `tach` or up to
+/// four levels above it (a build run from its source checkout); the
+/// user's data directory ([`user_tools_root`], where `cargo install
+/// --git` and the like put them); and last the tools of the checkout
+/// `tach` was compiled in, when it was compiled in one.
 fn find_tools_root() -> Option<PathBuf> {
+    if let Ok(p) = env::var("TACH_TOOLS_DIR") {
+        let root = PathBuf::from(p);
+        if root.is_dir() {
+            return Some(root);
+        }
+    }
     if let Ok(exe) = env::current_exe() {
         let mut cur = exe.parent();
         for _ in 0..4 {
@@ -311,11 +355,48 @@ fn find_tools_root() -> Option<PathBuf> {
             }
         }
     }
-    let manifest_tools = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tools");
-    if manifest_tools.is_dir() {
-        return Some(manifest_tools);
+    let user = user_tools_root();
+    if user.is_dir() {
+        return Some(user);
+    }
+    if let Some(root) = compiled_checkout_tools()
+        && root.is_dir()
+    {
+        return Some(root);
     }
     None
+}
+
+/// The user's tools directory: `$XDG_DATA_HOME/tachyon/tools`, else
+/// `~/.local/share/tachyon/tools`.
+pub fn user_tools_root() -> PathBuf {
+    if let Ok(d) = env::var("XDG_DATA_HOME")
+        && !d.trim().is_empty()
+    {
+        return PathBuf::from(d.trim()).join("tachyon").join("tools");
+    }
+    home_join(".local/share/tachyon/tools")
+        .unwrap_or_else(|| PathBuf::from(".tachyon-tools"))
+}
+
+/// The `.tools` of the checkout `tach` was compiled in.
+fn compiled_checkout_tools() -> Option<PathBuf> {
+    compiled_checkout_tools_in(&PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+}
+
+/// That directory for a given manifest directory: `None` when the
+/// manifest is one of cargo's own source checkouts (the registry, or
+/// `git/checkouts`: what `cargo install --git` or `--registry` builds
+/// from), where tools would be lost with the source.
+fn compiled_checkout_tools_in(manifest: &Path) -> Option<PathBuf> {
+    let is_cargo_source = |c: std::path::Component| {
+        let s = c.as_os_str().to_string_lossy();
+        s == "registry" || s == "checkouts"
+    };
+    if manifest.components().any(is_cargo_source) {
+        return None;
+    }
+    Some(manifest.join(".tools"))
 }
 
 fn find_named_child(dir: &Path, binary: &str) -> Option<PathBuf> {
@@ -367,6 +448,75 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn s(items: &[&str]) -> String {
+        PathBuf::from(items.join("/")).to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn a_registry_or_git_checkout_of_cargo_holds_no_tools() {
+        // What `cargo install --git` and `--registry` build from.
+        assert_eq!(
+            compiled_checkout_tools_in(Path::new(&s(&[
+                "/home/t",
+                ".cargo",
+                "registry",
+                "src",
+                "index.crates.io-6f17d22bba15001f",
+                "tachyon-build-0.3.0"
+            ]))),
+            None
+        );
+        assert_eq!(
+            compiled_checkout_tools_in(Path::new(&s(&[
+                "/home/t",
+                ".cargo",
+                "git",
+                "checkouts",
+                "tachyon-abc123",
+                "8e18f3c"
+            ]))),
+            None
+        );
+        // A source checkout keeps its tools beside it.
+        assert_eq!(
+            compiled_checkout_tools_in(Path::new(&s(&["/home/t", "Workspace", "tachyon"]))),
+            Some(PathBuf::from(s(&["/home/t", "Workspace", "tachyon", ".tools"])))
+        );
+    }
+
+    #[test]
+    fn backends_come_from_the_backend_dir_newest_first() {
+        let dir = std::env::temp_dir().join(format!("tach-backends-{}", std::process::id()));
+        let home = dir.join("forge");
+        for b in ["1.99.1", "nightly-2026-11-13", "1.100.1", "1.100.0"] {
+            std::fs::create_dir_all(home.join("backend").join(b)).unwrap();
+        }
+        std::fs::write(home.join("backend").join("README.txt"), "not a backend").unwrap();
+        std::fs::write(
+            home.join("manifest.json"),
+            "{\"rustc_toolchain\": \"1.101.0\", \"rustc_toolchains\": [\"1.101.0\", \"1.100.1\"]}",
+        )
+        .unwrap();
+        let strings = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            forge_backends(Some(&home)),
+            strings(&["1.100.1", "1.100.0", "1.99.1", "nightly-2026-11-13"])
+        );
+        // The manifest's build toolchain follows the backends, once.
+        assert_eq!(
+            forge_toolchains(Some(&home)),
+            strings(&["1.100.1", "1.100.0", "1.99.1", "nightly-2026-11-13", "1.101.0"])
+        );
+        assert!(toolchain_has_forge_backend(
+            "1.100.1-x86_64-unknown-linux-gnu",
+            Some(&home)
+        ));
+        assert!(!toolchain_has_forge_backend("1.99.0", Some(&home)));
+        assert!(!toolchain_has_forge_backend("1.101.0", Some(&home)));
+        assert_eq!(forge_backends(None), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_bun_semver() {
