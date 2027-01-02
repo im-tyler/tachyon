@@ -30,3 +30,30 @@ jobs:
           ./target/release/tach --version
           ./target/release/tach --help
           ./target/release/tach doctor
+
+  # The fast linkers only act on Linux, so build with the real, pinned ones.
+  linux-linkers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Link with Wild and mold
+        run: |
+          cargo build
+          export TACH_TOOLS_DIR="$RUNNER_TEMP/tools"
+          tach="$PWD/target/debug/tach"
+          "$tach" update rust --no-toolchain
+          "$tach" update rust --no-toolchain | tee again.txt
+          grep -q "already installed" again.txt
+          for linker in wild mold; do
+            cargo new --name demo "$RUNNER_TEMP/$linker"
+            cd "$RUNNER_TEMP/$linker"
+            CARGO_TARGET_DIR=target TACH_LINKER=$linker "$tach" build
+            ./target/debug/demo
+            readelf -p .comment target/debug/demo | tee comment.txt
+            grep -i "$linker" comment.txt
+            TACH_LINKER=$linker "$tach" ship
+            if readelf -p .comment target/release/demo | grep -i "$linker"; then
+              echo "ship must not use $linker"; exit 1
+            fi
+          done

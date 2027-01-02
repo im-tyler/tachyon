@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::project::parse_version;
+
 #[derive(Debug, Clone)]
 pub struct ToolPaths {
     // Rust
@@ -16,6 +18,9 @@ pub struct ToolPaths {
     pub tsgo: Option<PathBuf>,
     pub bun: Option<PathBuf>,
     pub tsc: Option<PathBuf>,
+    /// `TACH_TSGO`/`TACH_TSC`, which outrank the project's own copies.
+    pub tsgo_forced: bool,
+    pub tsc_forced: bool,
     // C / C++
     pub ftlc: Option<PathBuf>,
     pub cc: Option<PathBuf>,
@@ -88,6 +93,8 @@ impl ToolPaths {
             tsgo,
             bun,
             tsc,
+            tsgo_forced: env_names_tool("TACH_TSGO"),
+            tsc_forced: env_names_tool("TACH_TSC"),
             ftlc,
             cc,
             cxx,
@@ -206,7 +213,13 @@ pub struct ActiveToolchain {
 }
 
 /// `target` is the explicit `--target` triple of the build, if any.
-pub fn plan_forge(forge_home: Option<&Path>, target: Option<&str>) -> ForgePlan {
+///
+/// `min_rust` is the newest `rust-version` the workspace asks for.
+pub fn plan_forge(
+    forge_home: Option<&Path>,
+    target: Option<&str>,
+    min_rust: Option<Vec<u64>>,
+) -> ForgePlan {
     let backends = forge_backends(forge_home);
     if backends.is_empty() {
         return ForgePlan::Skip("no Forge backend is installed (run `tach update rust`)".into());
@@ -232,7 +245,10 @@ pub fn plan_forge(forge_home: Option<&Path>, target: Option<&str>) -> ForgePlan 
         version.as_deref(),
         &backends,
         &list_rustup_toolchains(),
-        |tc| target.is_none_or(|t| toolchain_has_target(tc, t)),
+        |tc| {
+            min_rust.as_ref().is_none_or(|m| parse_version(tc) >= *m)
+                && target.is_none_or(|t| toolchain_has_target(tc, t))
+        },
     )
 }
 
@@ -264,18 +280,18 @@ fn choose_forge_toolchain(
         ));
     }
     let stable = backends.iter().filter(|b| !b.starts_with("nightly"));
-    let mut missing_target = false;
+    let mut unusable = false;
     for backend in stable {
         if installed.iter().any(|i| names_toolchain(i, backend)) {
             if usable(backend) {
                 return ForgePlan::Use(Some(backend.clone()));
             }
-            missing_target = true;
+            unusable = true;
         }
     }
-    if missing_target {
+    if unusable {
         return ForgePlan::Skip(
-            "the installed Forge toolchain lacks this build's --target".to_string(),
+            "the installed Forge toolchain lacks this build's target or is older than the project's rust-version".to_string(),
         );
     }
     ForgePlan::Skip(format!(
@@ -395,6 +411,10 @@ pub fn tool_version(path: &Path) -> String {
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn env_names_tool(env_key: &str) -> bool {
+    env::var(env_key).is_ok_and(|p| resolve_executable(Path::new(&p)).is_some())
 }
 
 fn discover_tool(env_key: &str, candidates: &[Option<PathBuf>]) -> Option<PathBuf> {

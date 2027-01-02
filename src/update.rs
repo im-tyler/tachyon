@@ -130,6 +130,7 @@ pub fn run_update(args: &[String]) -> ExitCode {
 
     let mut release_cache: HashMap<&'static str, ReleaseInfo> = HashMap::new();
     let mut ok = true;
+    let mut unsupported = Vec::new();
 
     if do_rust {
         if let Some(triple) = target_triple() {
@@ -181,6 +182,7 @@ pub fn run_update(args: &[String]) -> ExitCode {
                 );
             }
         } else {
+            unsupported.push("rust");
             eprintln!(
                 "  [skip] rust tools: no prebuilt bundle for {}-{}",
                 std::env::consts::OS,
@@ -213,6 +215,7 @@ pub fn run_update(args: &[String]) -> ExitCode {
                 );
             }
         } else {
+            unsupported.push("ts/cpp");
             eprintln!(
                 "  [skip] ftlc/ftl-ts: unsupported platform {}-{}",
                 std::env::consts::OS,
@@ -221,6 +224,14 @@ pub fn run_update(args: &[String]) -> ExitCode {
         }
     }
 
+    // `all` may skip what a platform lacks, but not everything it was asked for.
+    let asked = usize::from(do_rust) + usize::from(do_ts || do_cpp);
+    if unsupported.len() == asked {
+        eprintln!(
+            "\nNothing was installed: there are no prebuilt tools for this platform. `tach` uses the standard toolchain instead."
+        );
+        return ExitCode::FAILURE;
+    }
     if ok {
         println!("\nDone. Run `tach doctor` to verify versions.");
         ExitCode::SUCCESS

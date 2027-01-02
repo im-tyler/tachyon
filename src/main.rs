@@ -3,6 +3,7 @@ mod cpp;
 mod detect;
 mod linker;
 mod pins;
+mod project;
 mod router;
 mod sha256;
 mod tools;
@@ -17,10 +18,14 @@ use std::time::Instant;
 
 use cache::{clear_skip, find_workspace_root, is_skipped, list_skips, record_skip};
 use detect::{Lang, detect_lang, extract_lang_flag};
-use linker::{apply_fast_linker, cargo_config_target_dir, detect_fast_linker};
+use linker::{
+    apply_fast_linker, build_target, cargo_config_target_dir, detect_fast_linker, is_host_target,
+};
+use project::{blaze_mismatch, min_rust_version, sets_dev_debug};
 use router::{
-    flag_value, has_cargo_only_check_flags, has_power_flag, has_release_flag,
+    CheckScope, check_scope, flag_value, has_power_flag, has_release_flag,
     is_blaze_unsupported_error, is_blaze_usage_error, release_flag, tool_args, without_flags,
+    without_power_flag,
 };
 use tools::{
     ForgePlan, ToolPaths, bun_supports_check, list_rustup_toolchains, plan_forge, tool_version,
@@ -154,90 +159,101 @@ fn dispatch_ship(args: &[String], forced: Option<Lang>) -> ExitCode {
 }
 
 fn run_rust_check(paths: &ToolPaths, args: &[String]) -> ExitCode {
-    let force_cargo = tool_args(args).iter().any(|a| a == "--cargo");
-    let retry_blaze = tool_args(args).iter().any(|a| a == "--retry-blaze");
-    let clean_args = without_flags(args, &["--cargo", "--retry-blaze"]);
+    let has = |flag: &str| tool_args(args).iter().any(|a| a == flag);
+    let (force_cargo, force_blaze, retry_blaze) =
+        (has("--cargo"), has("--blaze"), has("--retry-blaze"));
+    let clean_args = without_flags(args, &["--cargo", "--blaze", "--retry-blaze"]);
+    let no_fallback = env::var("TACH_NO_FALLBACK").as_deref() == Ok("1");
 
-    if force_cargo || has_cargo_only_check_flags(&clean_args) {
-        if !force_cargo {
-            eprintln!("[tach] cargo-specific flags detected -> mbx check");
+    let scope = check_scope(&clean_args);
+    let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let base = match scope {
+        CheckScope::Dir(d) => cwd.join(d),
+        _ => cwd,
+    };
+    // What cargo is asked instead. It has no notion of checking one file.
+    let single_file = matches!(scope, CheckScope::File(_));
+    let cargo = |why: &str| {
+        if !why.is_empty() {
+            eprintln!("[tach] {why} -> mbx check");
         }
         let mut cargs = vec!["check".to_string()];
-        cargs.extend(clean_args);
-        return run_mbx_or_cargo(paths, &cargs, false, false);
-    }
-
-    let Some(blaze) = &paths.blaze else {
-        eprintln!("[tach] blaze not found -> mbx check");
-        let mut cargs = vec!["check".to_string()];
-        cargs.extend(clean_args);
-        return run_mbx_or_cargo(paths, &cargs, false, false);
+        match scope {
+            CheckScope::CargoArgs => cargs.extend_from_slice(&clean_args),
+            CheckScope::Dir(_) => {
+                cargs.push("--manifest-path".to_string());
+                cargs.push(base.join("Cargo.toml").to_string_lossy().into_owned());
+            }
+            CheckScope::File(_) => {
+                eprintln!("[tach] cargo cannot check a single file, so the whole package is checked");
+            }
+            CheckScope::Workspace => {}
+        }
+        run_mbx_or_cargo(paths, &cargs, false, false)
     };
 
-    let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-    let ws_root = find_workspace_root(&cwd);
-    let blaze_ver = tool_version(blaze);
+    if force_cargo {
+        return cargo("");
+    }
+    if scope == CheckScope::CargoArgs {
+        return cargo("cargo arguments given");
+    }
+    let Some(blaze) = &paths.blaze else {
+        return cargo("blaze not found");
+    };
+    if !force_blaze && let Some(reason) = blaze_mismatch(&base) {
+        return cargo(&format!(
+            "blaze does not apply this project's compiler settings: {reason} (--blaze uses it anyway)"
+        ));
+    }
 
+    let ws_root = find_workspace_root(&base);
+    let blaze_ver = tool_version(blaze);
     if retry_blaze {
         clear_skip("blaze", &ws_root);
-    } else if is_skipped("blaze", &ws_root, &blaze_ver) {
-        eprintln!(
-            "[tach] skipping blaze (cached unsupported for {blaze_ver}; pass --retry-blaze to re-test) -> mbx check"
-        );
-        let mut cargs = vec!["check".to_string()];
-        cargs.extend(clean_args);
-        return run_mbx_or_cargo(paths, &cargs, false, false);
+    } else if !no_fallback && !force_blaze && is_skipped("blaze", &ws_root, &blaze_ver) {
+        return cargo(&format!(
+            "skipping blaze (cached unsupported for {blaze_ver}; pass --retry-blaze to re-test)"
+        ));
     }
 
     let t0 = Instant::now();
-    let output = Command::new(blaze)
-        .arg("check")
-        .args(&clean_args)
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => {
-            let _ = io::stdout().write_all(&out.stdout);
-            let _ = io::stderr().write_all(&out.stderr);
-            eprintln!("[tach] blaze check ok in {:.2}s", t0.elapsed().as_secs_f64());
-            ExitCode::SUCCESS
+    let out = match Command::new(blaze).arg("check").args(&clean_args).output() {
+        Ok(out) => out,
+        Err(e) => return cargo(&format!("failed to launch blaze ({e})")),
+    };
+    if !out.status.success() && !no_fallback {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if is_blaze_usage_error(&combined) {
+            return cargo("blaze does not accept these arguments");
         }
-        Ok(out) => {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let no_fallback = env::var("TACH_NO_FALLBACK").as_deref() == Ok("1");
-            if !no_fallback && is_blaze_usage_error(&combined) {
-                eprintln!(
-                    "[tach] blaze does not accept these flags -> falling back to mbx check"
-                );
-                let mut cargs = vec!["check".to_string()];
-                cargs.extend(clean_args);
-                return run_mbx_or_cargo(paths, &cargs, false, false);
-            }
-            if !no_fallback && is_blaze_unsupported_error(&combined) {
+        if is_blaze_unsupported_error(&combined) {
+            let code = cargo(&format!(
+                "blaze could not check this in full ({:.2}s)",
+                t0.elapsed().as_secs_f64()
+            ));
+            // Remember it only when cargo proves the project itself is fine: a
+            // broken build script or a failed download says nothing lasting.
+            if code == ExitCode::SUCCESS && !single_file && !combined.contains("not fetched:") {
                 record_skip("blaze", &ws_root, &blaze_ver);
-                eprintln!(
-                    "[tach] blaze hit unsupported crate/build-script ({:.2}s, cached until blaze updates) -> falling back to mbx check",
-                    t0.elapsed().as_secs_f64()
-                );
-                let mut cargs = vec!["check".to_string()];
-                cargs.extend(clean_args);
-                return run_mbx_or_cargo(paths, &cargs, false, false);
+                eprintln!("[tach] blaze is skipped for this workspace until it updates");
             }
-            let _ = io::stdout().write_all(&out.stdout);
-            let _ = io::stderr().write_all(&out.stderr);
-            exit_code_from_status(out.status.code())
-        }
-        Err(e) => {
-            eprintln!("[tach] failed to launch blaze ({e}) -> mbx check");
-            let mut cargs = vec!["check".to_string()];
-            cargs.extend(clean_args);
-            run_mbx_or_cargo(paths, &cargs, false, false)
+            return code;
         }
     }
+    let _ = io::stdout().write_all(&out.stdout);
+    let _ = io::stderr().write_all(&out.stderr);
+    if out.status.success() {
+        eprintln!(
+            "[tach] blaze check ok in {:.2}s (types and borrows; rustc lints are not run)",
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    exit_code_from_status(out.status.code())
 }
 
 fn run_rust_build(paths: &ToolPaths, args: &[String]) -> ExitCode {
@@ -256,7 +272,10 @@ fn run_rust_test(paths: &ToolPaths, args: &[String]) -> ExitCode {
 fn run_rust_dev(paths: &ToolPaths, subcmd: &str, args: &[String]) -> ExitCode {
     let full_debug = tool_args(args).iter().any(|a| a == "--full-debug");
     let mut cargs = vec![subcmd.to_string()];
-    cargs.extend(without_flags(args, &["--full-debug"]));
+    cargs.extend(without_flags(
+        &without_power_flag(args),
+        &["--full-debug"],
+    ));
     run_mbx_or_cargo(paths, &cargs, true, !full_debug && !has_release_flag(args))
 }
 
@@ -266,11 +285,13 @@ fn run_rust_release(paths: &ToolPaths, args: &[String]) -> ExitCode {
     if let Some(code) = try_forge(paths, "build", &full) {
         return code;
     }
+    let mut full = without_power_flag(&full);
     full.insert(0, "build".to_string());
     run_mbx_or_cargo(paths, &full, true, false)
 }
 
 fn run_rust_ship(paths: &ToolPaths, args: &[String]) -> ExitCode {
+    // Nothing of ours in a shipped binary: no fast linker either.
     let t0 = Instant::now();
     eprintln!("[tach] ship -> stock cargo build --release (LLVM)");
     let mut cmd = Command::new(&paths.cargo);
@@ -280,7 +301,6 @@ fn run_rust_ship(paths: &ToolPaths, args: &[String]) -> ExitCode {
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    let _linker_guard = apply_fast_linker(&mut cmd);
     finish_status("cargo --release (LLVM)", cmd.status(), t0)
 }
 
@@ -320,9 +340,11 @@ fn try_forge(paths: &ToolPaths, subcmd: &str, args: &[String]) -> Option<ExitCod
     let Some(forge) = &paths.forge else {
         return fallback("forge not found");
     };
-    let env_target = env::var("CARGO_BUILD_TARGET").ok();
-    let target = flag_value(args, "--target").or(env_target.as_deref());
-    let toolchain = match plan_forge(paths.forge_home.as_deref(), target) {
+    let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let target = build_target(args, &cwd).filter(|t| !is_host_target(t));
+    let min_rust = min_rust_version(&find_workspace_root(&cwd));
+    let plan = plan_forge(paths.forge_home.as_deref(), target.as_deref(), min_rust);
+    let toolchain = match plan {
         ForgePlan::Use(tc) => tc,
         ForgePlan::Skip(reason) => return fallback(&reason),
     };
@@ -373,7 +395,8 @@ fn run_mbx_or_cargo(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    if fast_debug && env::var_os("CARGO_PROFILE_DEV_DEBUG").is_none() {
+    let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    if fast_debug && env::var_os("CARGO_PROFILE_DEV_DEBUG").is_none() && !sets_dev_debug(&cwd) {
         cmd.env("CARGO_PROFILE_DEV_DEBUG", "line-tables-only");
     }
     let _linker_guard = apply_fast_linker(&mut cmd);
@@ -452,7 +475,7 @@ fn run_doctor() -> ExitCode {
     print_tool("mbx    ", paths.mbx.as_deref());
     print_tool("forge  ", paths.forge.as_deref());
     if let Some(fh) = &paths.forge_home {
-        let note = match plan_forge(Some(fh), None) {
+        let note = match plan_forge(Some(fh), None, min_rust_version(&find_workspace_root(&cwd))) {
             ForgePlan::Use(Some(tc)) => format!("toolchain here: {tc}"),
             ForgePlan::Use(None) => "matches the rustc on PATH".to_string(),
             ForgePlan::Skip(reason) => {
@@ -679,7 +702,7 @@ target-dir = "/var/cache/cargo-target"
 offline = false
 "#;
         assert_eq!(
-            linker::toml_build_value(cfg, "target-dir").as_deref(),
+            project::toml_value(cfg, "build", "target-dir").as_deref(),
             Some("/var/cache/cargo-target")
         );
 
@@ -687,13 +710,13 @@ offline = false
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
 "#;
-        assert_eq!(linker::toml_build_value(other, "target-dir"), None);
+        assert_eq!(project::toml_value(other, "build", "target-dir"), None);
 
         let commented = r#"
 [build]
 # target-dir = "/tmp/foo"
 "#;
-        assert_eq!(linker::toml_build_value(commented, "target-dir"), None);
+        assert_eq!(project::toml_value(commented, "build", "target-dir"), None);
     }
 
     #[test]
