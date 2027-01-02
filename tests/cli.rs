@@ -36,7 +36,7 @@ mod unix {
                 root: root.canonicalize().unwrap(),
             };
             // Says what it was asked to do, and with which flags.
-            sandbox.tool("mbx", r#"echo "mbx $* RUSTFLAGS=[$RUSTFLAGS]""#);
+            sandbox.tool("mbx", r#"echo "mbx $* RUSTFLAGS=[$RUSTFLAGS] DEBUG=[$CARGO_PROFILE_DEV_DEBUG]""#);
             sandbox
         }
 
@@ -87,6 +87,7 @@ mod unix {
                 "RUSTFLAGS",
                 "CARGO_ENCODED_RUSTFLAGS",
                 "TACH_LINKER",
+                "CARGO_PROFILE_DEV_DEBUG",
                 "TACH_LANG",
                 "TACH_NO_FALLBACK",
             ] {
@@ -169,6 +170,15 @@ mod unix {
         s.file("check/keep", "");
         let shadowed = s.tach(&["test"]).output().unwrap();
         assert!(!shadowed.status.success(), "{}", text(&shadowed));
+        // ... unless a prerequisite is always rebuilt, and then it does run.
+        s.file("Makefile", "check: all\n\t@echo RAN\n.PHONY: all\nall:\n");
+        let rebuilt = s.tach(&["test"]).output().unwrap();
+        assert!(rebuilt.status.success() && text(&rebuilt).contains("RAN"));
+        s.file("old", "");
+        s.file("check/newer", "");
+        s.file("Makefile", "check: old\n\t@echo RAN\nold:\n");
+        let current = s.tach(&["test"]).output().unwrap();
+        assert_eq!(current.status.success(), text(&current).contains("RAN"));
         s.file("Makefile", ".PHONY: check\ncheck:\n\t@echo RAN\n");
         let phony = s.tach(&["test"]).output().unwrap();
         assert!(phony.status.success() && text(&phony).contains("RAN"));
@@ -182,7 +192,7 @@ mod unix {
         let ctest = |listed: &str, code: u8| {
             s.tool(
                 "ctest",
-                &format!("if [ \"$1\" = -N ]; then echo 'Total Tests: {listed}'; exit 0; fi\necho RAN; exit {code}"),
+                &format!("case \"$*\" in *-N*) echo 'Total Tests: {listed}'; exit 0;; esac\necho RAN; exit {code}"),
             );
             s.tach(&["test"]).output().unwrap()
         };
@@ -223,6 +233,20 @@ mod unix {
         }
         let out = run("1.98.0-x (default)", &["release"]);
         assert!(out.contains("forge ran with 1.100.1:"), "{out}");
+
+        // Nor is it swapped for one that cannot build the project.
+        s.file(".cargo/config.toml", "[build]\ntarget = \"wasm32-unknown-unknown\"\n");
+        let out = run("1.98.0-x (default)", &["release", "--power", "eco"]);
+        assert!(out.contains("mbx build --release RUST"), "{out}");
+        s.file(".cargo/config.toml", "");
+        s.file(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.101\"\n",
+        );
+        let out = run("1.101.0-x (default)", &["release"]);
+        assert!(!out.contains("forge ran"), "{out}");
+        s.cargo_project("fn main() {}\n");
+
         let out = run("1.100.1-x (overridden by '/p')", &["release", "--release"]);
         assert!(out.contains("forge ran with 1.100.1-x:"), "{out}");
         assert_eq!(out.matches("--release").count(), 1, "{out}");
@@ -260,5 +284,184 @@ mod unix {
         let out = s.tach(&["test", "-t", "x"]).output().unwrap();
         assert!(text(&out).contains("npm run test -- -t x"), "{}", text(&out));
         assert_eq!(out.status.code(), Some(3));
+    }
+
+    #[test]
+    fn ship_uses_no_injected_linker() {
+        let s = Sandbox::new("ship");
+        s.tool("mold", "exit 1");
+        s.cargo_project("fn main() {}\n");
+        let out = s.tach(&["ship"]).env("TACH_LINKER", "mold").output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    }
+
+    #[test]
+    fn check_uses_blaze_only_where_it_agrees_with_cargo() {
+        let s = Sandbox::new("blaze");
+        s.tool("blaze", "echo \"BLAZE RAN $*\"");
+        let run = |args: &[&str], rustflags: &str| {
+            let mut cmd = s.tach(args);
+            cmd.env("TACH_BLAZE", s.root.join("bin/blaze"));
+            if !rustflags.is_empty() {
+                cmd.env("RUSTFLAGS", rustflags);
+            }
+            text(&cmd.output().unwrap())
+        };
+        let plain = || s.cargo_project("fn main() {}\n");
+        plain();
+        assert!(run(&["check"], "").contains("BLAZE RAN check"));
+
+        for flag in ["-q", "--all", "--keep-going", "-v", "-pdemo", "--locked"] {
+            let out = run(&["check", flag], "");
+            assert!(out.contains(&format!("mbx check {flag} ")), "{out}");
+        }
+        assert!(run(&["check", "--fresh", "-q"], "").contains("mbx check -q "));
+        let file = run(&["check", "src/main.rs"], "-Dwarnings");
+        assert!(file.contains("mbx check --manifest-path "), "{file}");
+        assert!(run(&["check"], "-Dwarnings").contains("mbx check"));
+
+        s.file("src/main.rs", "#![deny(warnings)]\nfn main() {}\n");
+        assert!(run(&["check"], "").contains("mbx check"));
+        assert!(run(&["check", "--blaze"], "").contains("BLAZE RAN"));
+        plain();
+
+        s.file(".cargo/config.toml", "[build]\nrustflags = [\"-Dwarnings\"]\n");
+        assert!(run(&["check"], "").contains("mbx check"));
+        s.file(".cargo/config.toml", "[build]\nwarnings = \"deny\"\n");
+        assert!(run(&["check"], "").contains("mbx check"));
+        s.file(".cargo/config.toml", "[build]\ntarget = \"wasm32-unknown-unknown\"\n");
+        assert!(run(&["check"], "").contains("mbx check"));
+        s.file(".cargo/config.toml", "");
+
+        for extra in [
+            "[lints.rust]\nunsafe_code = \"forbid\"\n",
+            "rust-version = \"99.0\"\n",
+        ] {
+            s.file(
+                "Cargo.toml",
+                &format!("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n{extra}"),
+            );
+            let out = run(&["check"], "");
+            assert!(out.contains("mbx check"), "{extra}: {out}");
+        }
+    }
+
+    #[test]
+    fn blaze_is_skipped_only_when_cargo_passes() {
+        let s = Sandbox::new("blaze-skip");
+        s.cargo_project("fn main() {}\n");
+        s.tool("blaze", "echo 'not checked: demo'; exit 1");
+        let check = |mbx: &str| {
+            s.tool("mbx", mbx);
+            let mut cmd = s.tach(&["check"]);
+            cmd.env("TACH_BLAZE", s.root.join("bin/blaze"));
+            text(&cmd.output().unwrap())
+        };
+        check("exit 101");
+        let again = check("exit 0");
+        assert!(!again.contains("skipping blaze"), "{again}");
+        assert!(check("exit 0").contains("skipping blaze"));
+    }
+
+    #[test]
+    fn project_debug_setting_wins() {
+        let s = Sandbox::new("debug");
+        s.cargo_project("fn main() {}\n");
+        let build = || text(&s.tach(&["build"]).output().unwrap());
+        assert!(build().contains("DEBUG=[line-tables-only]"));
+        s.file(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[profile.dev]\ndebug = 2\n",
+        );
+        assert!(build().contains("DEBUG=[]"));
+    }
+
+    #[test]
+    fn make_tests_run_once() {
+        let s = Sandbox::new("once");
+        s.tool("mbx", r#"shift 2; exec "$@""#);
+        s.file("Makefile", ".PHONY: test\ntest:\n\t+@echo x >> ran\n");
+        fs::create_dir_all(s.root.join("project/sub")).unwrap();
+        let mut cmd = s.tach(&["test"]);
+        cmd.current_dir(s.root.join("project/sub"));
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        let ran = fs::read_to_string(s.root.join("project/ran")).unwrap();
+        assert_eq!(ran.lines().count(), 1);
+    }
+
+    #[test]
+    fn cpp_commands_do_not_pass_without_doing_their_job() {
+        let s = Sandbox::new("cpp");
+        s.tool("ftlc", "case \" $* \" in *' -c '*) exit 0;; esac\necho no main; exit 1");
+        let run = |args: &[&str]| {
+            s.tach(args)
+                .env("TACH_FTLC", s.root.join("bin/ftlc"))
+                .output()
+                .unwrap()
+        };
+        s.file("CMakeLists.txt", "");
+        s.file("build/CMakeCache.txt", "CMAKE_BUILD_TYPE:STRING=Debug\n");
+        assert!(run(&["build"]).status.success());
+        assert!(!run(&["build", "--ftl"]).status.success());
+        assert!(!run(&["release"]).status.success());
+        assert!(!run(&["ship"]).status.success());
+        // A file without `main` is still a correct file.
+        s.file("util.c", "int f(void) { return 1; }\n");
+        let out = run(&["check", "util.c"]);
+        assert!(out.status.success(), "{}", text(&out));
+    }
+
+    #[test]
+    fn solution_tsconfigs_check_their_projects() {
+        let s = Sandbox::new("solution");
+        s.file(
+            "tsconfig.json",
+            "{\n  // vite\n  \"files\": [],\n  \"references\": [{ \"path\": \"./tsconfig.app.json\" }, { \"path\": \"./node\" }]\n}\n",
+        );
+        s.file("tsconfig.app.json", "{}");
+        s.file("node/tsconfig.json", "{}");
+        // Finds errors in the first project only.
+        s.tool(
+            "ftl-ts",
+            "echo \"ftl $*\"; case \"$*\" in *app.json*) exit 2;; esac",
+        );
+        s.tool("tsgo", "echo \"tsgo $*\"");
+        let check = || {
+            s.tach(&["check"])
+                .env("TACH_FTL_TS", s.root.join("bin/ftl-ts"))
+                .output()
+                .unwrap()
+        };
+        let out = check();
+        let shown = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{shown}");
+        assert!(shown.contains("tsconfig.app.json --noEmit"), "{shown}");
+        assert!(shown.contains("tsconfig.json --noEmit"), "{shown}");
+
+        // Projects that reference each other can only be built in order.
+        s.file("node/tsconfig.json", r#"{"references":[{"path":"../tsconfig.app.json"}]}"#);
+        let out = check();
+        let shown = text(&out);
+        assert!(out.status.success(), "{shown}");
+        assert!(shown.contains("tsgo --build ") && !shown.contains("--noEmit"), "{shown}");
+    }
+
+    #[test]
+    fn the_projects_own_compiler_emits() {
+        let s = Sandbox::new("emit");
+        s.file("tsconfig.json", "{}");
+        s.tool("tsgo", "echo GLOBAL");
+        s.file("node_modules/.bin/tsc", "#!/bin/sh\necho LOCAL\n");
+        let local = s.root.join("project/node_modules/.bin/tsc");
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = text(&s.tach(&["ship"]).output().unwrap());
+        assert!(out.contains("LOCAL"), "{out}");
+        let forced = s
+            .tach(&["ship"])
+            .env("TACH_TSGO", s.root.join("bin/tsgo"))
+            .output()
+            .unwrap();
+        assert!(text(&forced).contains("GLOBAL"));
     }
 }

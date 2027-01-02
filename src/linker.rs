@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::cache::find_workspace_root;
+use crate::project::toml_value;
 use crate::router::{flag_value, tool_args};
 use crate::tools::find_tools_root_opt;
 
@@ -179,32 +180,41 @@ fn project_linker_settings(cmd: &Command) -> Option<String> {
     {
         return Some("settings passed with --config".to_string());
     }
+    let cwd = env::current_dir().ok()?;
+    flags_source(&cwd).or_else(|| {
+        build_target(&args, &cwd)
+            .filter(|t| !is_host_target(t))
+            .map(|t| format!("the linker of target {t}"))
+    })
+}
+
+/// Where rustflags or a linker are set for builds in `dir`, apart from the
+/// plain `RUSTFLAGS` variable.
+pub fn flags_source(dir: &Path) -> Option<String> {
     for (key, val) in env::vars_os() {
         let key = key.to_string_lossy();
         if !val.is_empty() && is_cargo_flags_env(&key) {
             return Some(key.into_owned());
         }
     }
-
-    let configs: Vec<(PathBuf, String)> = cargo_config_files(&env::current_dir().ok()?)
+    cargo_config_files(dir)
         .into_iter()
-        .filter_map(|p| fs::read_to_string(&p).ok().map(|c| (p, c)))
-        .collect();
-    if let Some((path, _)) = configs.iter().find(|(_, c)| config_sets_linker_or_flags(c)) {
-        return Some(format!("the rustflags/linker settings in {}", path.display()));
-    }
+        .find(|p| fs::read_to_string(p).is_ok_and(|c| config_sets_linker_or_flags(&c)))
+        .map(|p| format!("the rustflags/linker settings in {}", p.display()))
+}
 
-    let target = flag_value(&args, "--target")
+/// The target triple a build is for when one is chosen: `--target`, then
+/// `CARGO_BUILD_TARGET`, then `build.target` of the cargo config.
+pub fn build_target(args: &[String], dir: &Path) -> Option<String> {
+    flag_value(args, "--target")
         .map(str::to_string)
         .or_else(|| env::var("CARGO_BUILD_TARGET").ok().filter(|t| !t.is_empty()))
         .or_else(|| {
-            configs
+            cargo_config_files(dir)
                 .iter()
-                .find_map(|(_, c)| toml_build_value(c, "target"))
-        });
-    target
-        .filter(|t| !is_host_target(t))
-        .map(|t| format!("the linker of target {t}"))
+                .filter_map(|p| fs::read_to_string(p).ok())
+                .find_map(|c| toml_value(&c, "build", "target"))
+        })
 }
 
 fn is_cargo_flags_env(key: &str) -> bool {
@@ -213,9 +223,11 @@ fn is_cargo_flags_env(key: &str) -> bool {
             && (key.ends_with("_RUSTFLAGS") || key.ends_with("_LINKER")))
 }
 
-fn is_host_target(target: &str) -> bool {
+pub fn is_host_target(target: &str) -> bool {
     let suffix = if cfg!(target_os = "macos") {
         "apple-darwin"
+    } else if cfg!(windows) {
+        "pc-windows-msvc"
     } else {
         "unknown-linux-gnu"
     };
@@ -235,7 +247,7 @@ fn config_sets_linker_or_flags(contents: &str) -> bool {
 
 /// The config files cargo reads for a build started in `start`, nearest first,
 /// the one in `CARGO_HOME` last.
-fn cargo_config_files(start: &Path) -> Vec<PathBuf> {
+pub fn cargo_config_files(start: &Path) -> Vec<PathBuf> {
     let start = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
     let mut dirs: Vec<PathBuf> = start.ancestors().map(|d| d.join(".cargo")).collect();
     let home = env::var_os("CARGO_HOME")
@@ -329,36 +341,19 @@ fn target_dir(cmd: &Command) -> Option<PathBuf> {
 /// `[build] target-dir` of the nearest cargo config that sets it.
 pub fn cargo_config_target_dir(start: &Path) -> Option<PathBuf> {
     cargo_config_files(start).into_iter().find_map(|p| {
-        let raw = toml_build_value(&fs::read_to_string(&p).ok()?, "target-dir")?;
+        let raw = toml_value(&fs::read_to_string(&p).ok()?, "build", "target-dir")?;
         // Relative to the directory that holds `.cargo`.
         Some(p.parent()?.parent()?.join(raw))
     })
 }
 
-/// A string value under `[build]`.
-pub fn toml_build_value(contents: &str, wanted: &str) -> Option<String> {
-    let mut in_build = false;
-    for raw_line in contents.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            in_build = line == "[build]";
-            continue;
-        }
-        if let Some((key, val)) = line.split_once('=')
-            && (key.trim() == wanted && in_build
-                || key.trim().strip_prefix("build.") == Some(wanted))
-        {
-            let val = val.trim().trim_matches(['"', '\'']).trim();
-            if !val.is_empty() {
-                return Some(val.to_string());
-            }
-        }
-    }
-    None
-}
-
 /// Apply fast linker flags directly to a `clang`/`gcc` invocation (`tach build` on C/C++).
-pub fn apply_fast_linker_cc(cmd: &mut Command, compiler: &Path) {
+/// `args` are the caller's own: nothing is added when they do not link, or
+/// already choose a linker or target.
+pub fn apply_fast_linker_cc(cmd: &mut Command, compiler: &Path, args: &[String]) {
+    if !wants_fast_linker(args) {
+        return;
+    }
     let Some(linker) = detect_fast_linker() else {
         return;
     };
@@ -383,6 +378,17 @@ pub fn apply_fast_linker_cc(cmd: &mut Command, compiler: &Path) {
     if let Some(dir) = linker.path.parent() {
         prepend_to_path(cmd, dir);
     }
+}
+
+fn wants_fast_linker(args: &[String]) -> bool {
+    !args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "-c" | "-S" | "-E" | "-M" | "-MM" | "-fsyntax-only" | "-r" | "-target"
+        ) || ["-fuse-ld", "--ld-path", "-B", "--target"]
+            .iter()
+            .any(|p| a.starts_with(p))
+    })
 }
 
 fn prepend_to_path(cmd: &mut Command, dir: &Path) {
@@ -490,6 +496,15 @@ mod tests {
             dir(&["test", "--", "--target-dir", "/tmp/not-cargo"]),
             Some(PathBuf::from("/tmp/not-cargo"))
         );
+    }
+
+    #[test]
+    fn leaves_cc_commands_that_choose_their_own_linker() {
+        let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        assert!(wants_fast_linker(&v(&["a.c", "-o", "a"])));
+        for args in [["-c", "a.c"], ["-fuse-ld=lld", "a.c"], ["--target=riscv64", "a.c"]] {
+            assert!(!wants_fast_linker(&v(&args)), "{args:?}");
+        }
     }
 
     #[test]

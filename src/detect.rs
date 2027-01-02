@@ -96,7 +96,7 @@ pub fn detect_lang(cwd: &Path, args: &[String], forced: Option<Lang>) -> Lang {
     loop {
         let has_rust = cur.join("Cargo.toml").is_file();
         let has_ts = cur.join("tsconfig.json").is_file();
-        let has_cpp = cur.join("CMakeLists.txt").is_file() || cur.join("Makefile").is_file();
+        let has_cpp = cur.join("CMakeLists.txt").is_file() || has_makefile(&cur);
 
         if has_rust {
             return Lang::Rust;
@@ -115,14 +115,18 @@ pub fn detect_lang(cwd: &Path, args: &[String], forced: Option<Lang>) -> Lang {
     Lang::Rust
 }
 
+pub fn has_makefile(dir: &Path) -> bool {
+    ["GNUmakefile", "makefile", "Makefile"]
+        .iter()
+        .any(|f| dir.join(f).is_file())
+}
+
+pub fn is_cpp_source(arg: &str) -> bool {
+    !arg.starts_with('-') && [".c", ".cc", ".cpp", ".cxx"].iter().any(|e| arg.ends_with(e))
+}
+
 pub fn has_cpp_source_args(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        !a.starts_with('-')
-            && (a.ends_with(".c")
-                || a.ends_with(".cc")
-                || a.ends_with(".cpp")
-                || a.ends_with(".cxx"))
-    })
+    args.iter().any(|a| is_cpp_source(a))
 }
 
 pub fn is_cpp_file_arg(args: &[String]) -> bool {

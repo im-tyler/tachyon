@@ -40,47 +40,33 @@ pub fn without_flags(args: &[String], flags: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// Returns true if the arguments contain Cargo-specific flags that Blaze's
-/// `blaze check` CLI does not understand, so `tach check` should route directly
-/// to `mbx check` (or `cargo check`).
-pub fn has_cargo_only_check_flags(args: &[String]) -> bool {
-    const CARGO_FLAGS: &[&str] = &[
-        "-p",
-        "--package",
-        "--workspace",
-        "--features",
-        "--no-default-features",
-        "--all-features",
-        "--all-targets",
-        "--lib",
-        "--bin",
-        "--bins",
-        "--tests",
-        "--benches",
-        "--examples",
-        "--release",
-        "--profile",
-        "--target",
-        "--target-dir",
-        "--manifest-path",
-        "--message-format",
-        // Resolution flags: Blaze's own CLI is `blaze check [--fresh]
-        // [DIR | FILE.rs]`, and it answers these with its usage line.
-        "--locked",
-        "--offline",
-        "--frozen",
-    ];
-    tool_args(args).iter().any(|a| {
-        CARGO_FLAGS.contains(&a.as_str())
-            || a.starts_with("--package=")
-            || a.starts_with("--features=")
-            || a.starts_with("--bin=")
-            || a.starts_with("--profile=")
-            || a.starts_with("--target=")
-            || a.starts_with("--target-dir=")
-            || a.starts_with("--manifest-path=")
-            || a.starts_with("--message-format=")
-    })
+/// The one argument shape Blaze and `tach check` share: `[--fresh] [DIR | FILE.rs]`.
+/// Everything else is a cargo argument, so new or abbreviated cargo flags
+/// never reach Blaze.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckScope<'a> {
+    Workspace,
+    Dir(&'a str),
+    File(&'a str),
+    CargoArgs,
+}
+
+pub fn check_scope(args: &[String]) -> CheckScope<'_> {
+    let mut scope = CheckScope::Workspace;
+    for a in args {
+        if a == "--fresh" {
+            continue;
+        }
+        if a.starts_with('-') || scope != CheckScope::Workspace {
+            return CheckScope::CargoArgs;
+        }
+        scope = if a.ends_with(".rs") {
+            CheckScope::File(a)
+        } else {
+            CheckScope::Dir(a)
+        };
+    }
+    scope
 }
 
 /// Returns true if Blaze printed its CLI usage line (an argument Blaze does not
@@ -89,7 +75,12 @@ pub fn has_cargo_only_check_flags(args: &[String]) -> bool {
 pub fn is_blaze_usage_error(output: &str) -> bool {
     output
         .lines()
-        .any(|line| line.trim_start().starts_with("blaze: usage:"))
+        .any(|line| {
+            let line = line.trim_start();
+            line.starts_with("blaze: usage:")
+                || line.starts_with("error: unknown option")
+                || line.starts_with("error: unknown short flag")
+        })
 }
 
 /// Returns true if Blaze's stderr/stdout indicates an unsupported Blaze feature
@@ -138,6 +129,23 @@ fn has_only_external_dep_diagnostics(output: &str) -> bool {
 }
 
 /// Returns true if the user already passed a `--power` flag to Forge.
+/// Drop Forge's `--power <level>`, which cargo does not know.
+pub fn without_power_flag(args: &[String]) -> Vec<String> {
+    let own = tool_args(args).len();
+    let mut out = Vec::with_capacity(args.len());
+    let mut skip_value = false;
+    for (i, a) in args.iter().enumerate() {
+        if skip_value {
+            skip_value = false;
+        } else if i < own && a == "--power" {
+            skip_value = true;
+        } else if i >= own || !a.starts_with("--power=") {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
 pub fn has_power_flag(args: &[String]) -> bool {
     args.iter()
         .any(|a| a == "--power" || a.starts_with("--power="))
@@ -169,17 +177,19 @@ mod tests {
     }
 
     #[test]
-    fn detects_cargo_only_flags() {
-        assert!(!has_cargo_only_check_flags(&s(&[])));
-        assert!(!has_cargo_only_check_flags(&s(&["--fresh"])));
-        assert!(has_cargo_only_check_flags(&s(&["-p", "neutron"])));
-        assert!(has_cargo_only_check_flags(&s(&["--no-default-features"])));
-        assert!(has_cargo_only_check_flags(&s(&["--features=server"])));
-        assert!(has_cargo_only_check_flags(&s(&["--workspace"])));
-        assert!(has_cargo_only_check_flags(&s(&["--locked"])));
-        assert!(has_cargo_only_check_flags(&s(&["--target-dir", "/tmp/t"])));
-        assert!(has_cargo_only_check_flags(&s(&["--target-dir=/tmp/t"])));
-        assert!(has_cargo_only_check_flags(&s(&["-p", "x", "--locked", "--no-fail-fast"])));
+    fn only_blazes_own_arguments_reach_blaze() {
+        let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(check_scope(&v(&[])), CheckScope::Workspace);
+        assert_eq!(check_scope(&v(&["--fresh"])), CheckScope::Workspace);
+        assert_eq!(check_scope(&v(&["crates/a"])), CheckScope::Dir("crates/a"));
+        assert_eq!(check_scope(&v(&["src/a.rs"])), CheckScope::File("src/a.rs"));
+        for args in [["-q"], ["--all"], ["-pfoo"], ["--locked"], ["-F=x"], ["--"]] {
+            assert_eq!(check_scope(&v(&args)), CheckScope::CargoArgs, "{args:?}");
+        }
+        assert_eq!(
+            without_power_flag(&v(&["--power", "eco", "--power=max", "-v", "--", "--power"])),
+            v(&["-v", "--", "--power"])
+        );
     }
 
     #[test]
