@@ -38,20 +38,20 @@ pub fn find_workspace_root(start: &Path) -> PathBuf {
 }
 
 fn cache_file_path(tool: &str) -> Option<PathBuf> {
-    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("tach").join(format!("{tool}-skip.txt")));
-    }
-    #[cfg(windows)]
-    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(local).join("tach").join(format!("{tool}-skip.txt")));
-    }
-    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
-    Some(
-        PathBuf::from(home)
-            .join(".cache")
-            .join("tach")
-            .join(format!("{tool}-skip.txt")),
-    )
+    cache_path(&format!("{tool}-skip.txt"))
+}
+
+/// A file in `tach`'s own cache directory.
+pub fn cache_path(file: &str) -> Option<PathBuf> {
+    let var = |key: &str| env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base = var("XDG_CACHE_HOME")
+        .or_else(|| var("LOCALAPPDATA").filter(|_| cfg!(windows)))
+        .or_else(|| {
+            var("HOME")
+                .or_else(|| var("USERPROFILE"))
+                .map(|h| h.join(".cache"))
+        })?;
+    Some(base.join("tach").join(file))
 }
 
 /// The directory a workspace's skip entries are keyed by: its git common

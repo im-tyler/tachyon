@@ -464,4 +464,45 @@ mod unix {
             .unwrap();
         assert!(text(&forced).contains("GLOBAL"));
     }
+
+    /// Without a terminal nothing may be asked or downloaded.
+    #[test]
+    fn scripts_get_one_hint_and_no_download() {
+        let s = Sandbox::new("offer");
+        s.tool("curl", "echo DOWNLOADED; exit 1");
+        s.tool("tsgo", "echo TSGO RAN");
+        s.file("tsconfig.json", "{}");
+        let check = |opt_out: bool| {
+            let mut cmd = s.tach(&["check"]);
+            cmd.env("HOME", &s.root).env_remove("TACH_FTL_TS");
+            if opt_out {
+                cmd.env("TACH_NO_PROMPT", "1");
+            }
+            text(&cmd.output().unwrap())
+        };
+        let hint = "faster tools are available (ftl-ts): run `tach update ts`";
+        assert!(!check(true).contains(hint));
+        let first = check(false);
+        assert!(first.contains(hint) && first.contains("TSGO RAN"), "{first}");
+        assert!(!first.contains("DOWNLOADED"));
+        assert!(!check(false).contains(hint), "the hint comes once");
+    }
+
+    #[test]
+    fn doctor_reports_outdated_tools() {
+        let s = Sandbox::new("doctor");
+        s.tool("mbx", "echo mbx 1.0.0");
+        s.tool(
+            "curl",
+            "for url; do :; done\ncase $url in *tachyon*) echo '{\"tag_name\":\"v99.0.0\"}';; *) exit 22;; esac",
+        );
+        let doctor = |args: &[&str]| s.tach(args).env("HOME", &s.root).output().unwrap();
+        let offline = text(&doctor(&["doctor"]));
+        assert!(offline.contains("[old]  mbx 1.0.0 -> "), "{offline}");
+        assert!(offline.contains("your own copy") && !offline.contains("99.0.0"), "{offline}");
+        let online = text(&doctor(&["doctor", "--online"]));
+        assert!(online.contains("tach 99.0.0 is out"), "{online}");
+        assert!(online.contains("[fail] mbx: could not reach"), "{online}");
+        assert_eq!(doctor(&["doctor", "--nope"]).status.code(), Some(2));
+    }
 }
