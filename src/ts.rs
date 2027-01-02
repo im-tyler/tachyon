@@ -25,7 +25,7 @@ pub fn run_ts_check(paths: &ToolPaths, args: &[String]) -> ExitCode {
     }
 
     let Some(ftl_ts) = &paths.ftl_ts else {
-        eprintln!("[tach] ftl-ts not installed (run `tach update ts`) -> using fallback checker");
+        eprintln!("[tach] ftl-ts not installed -> using fallback checker");
         return run_ts_fallback_check(paths, &clean_args, args);
     };
 

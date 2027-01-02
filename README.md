@@ -12,7 +12,8 @@ A lightweight, zero-dependency build orchestrator that routes each build phase t
 # 1. Install `tach` into ~/.cargo/bin (pure Rust std, zero dependencies)
 cargo install --path .
 
-# 2. Pull pinned, SHA-256-verified prebuilt tools from upstream GitHub Releases (all optional)
+# 2. Pull pinned, SHA-256-verified prebuilt tools from upstream GitHub Releases (all optional;
+#    the first `tach check`/`build` in a project also offers the ones for its language)
 tach update              # installs pinned versions verified against src/pins.rs
 # or selectively / opt into upstream latest (still SHA-256 verified):
 tach update rust         # Blaze, mbx, Forge (+ Wild & mold on Linux)
@@ -21,8 +22,9 @@ tach update cpp          # ftlc (C23/C++23 compiler, experimental)
 tach update --latest     # pull latest GitHub releases (verified via GitHub asset digests)
 tach update --force      # reinstall tools that are already current
 
-# 3. Verify detected tools, linkers, toolchains, and disk space
+# 3. Verify detected tools, outdated versions, linkers, toolchains, and disk space
 tach doctor
+tach doctor --online     # also look for newer releases of the tools and of tach
 
 # 4. Run the same commands in Rust, TypeScript, or C/C++ repos
 tach check               # Sub-second check with automatic cached fallback
@@ -115,6 +117,7 @@ Tachyon stands on the shoulders of these open-source projects — all credit for
 - `TACH_BLAZE`, `TACH_MBX`, `TACH_FORGE`, `TACH_FTL_TS`, `TACH_FTLC`, `TACH_TSGO`, `TACH_BUN`, `TACH_TSC` — explicit binary paths
 - `TACH_LINKER=wild|mold|lld|default` — override automatic linker selection
 - `TACH_NO_FALLBACK=1` — disable automatic fallback on `Blaze`, `ftl-ts`, and `ftlc`
+- `TACH_NO_PROMPT=1` — never offer to install missing tools (CI and scripts are never asked; they get one hint)
 - `TACH_NO_RUSTUP=1` — skip automatic `rustup toolchain install --profile minimal` for Forge during `tach update` (same as `--no-toolchain`)
 - `TACH_MBX_ALWAYS=1` — force `mbx` even when `CARGO_TARGET_DIR` / `.cargo/config.toml` `target-dir` is set
 - `CARGO_PROFILE_DEV_DEBUG` — overrides `tach build`'s default `line-tables-only`

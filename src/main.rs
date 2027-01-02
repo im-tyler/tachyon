@@ -2,9 +2,11 @@ mod cache;
 mod cpp;
 mod detect;
 mod linker;
+mod outdated;
 mod pins;
 mod project;
 mod router;
+mod setup;
 mod sha256;
 mod tools;
 mod ts;
@@ -22,6 +24,7 @@ use linker::{
     apply_fast_linker, build_target, cargo_config_target_dir, detect_fast_linker, is_host_target,
 };
 use project::{blaze_mismatch, min_rust_version, sets_dev_debug};
+use setup::{Task, discover_or_offer};
 use router::{
     CheckScope, check_scope, flag_value, has_power_flag, has_release_flag,
     is_blaze_unsupported_error, is_blaze_usage_error, release_flag, tool_args, without_flags,
@@ -64,7 +67,7 @@ fn main() -> ExitCode {
             println!("tach {VERSION} (Tachyon multi-language build orchestrator)");
             ExitCode::SUCCESS
         }
-        "doctor" => run_doctor(),
+        "doctor" => run_doctor(rest),
         "setup" => run_setup(),
         "update" => update::run_update(rest),
         "check" => dispatch_check(rest, forced_lang),
@@ -96,13 +99,14 @@ USAGE:
   tach ship [ARGS...]                  Verified ship   (Rust: cargo+LLVM | TS: tsgo/tsc | C/C++: clang/gcc)
   tach bench <SUBCMD> [ARGS...]        Run any subcommand and print wall time
   tach update [all|rust|ts|cpp] [--latest] [--force] [--no-toolchain]  Install pinned SHA-256-verified tools (and Forge's minimal rustup toolchain)
-  tach doctor                          Inspect detected tools, linkers, skip-cache, and disk
+  tach doctor [--online]               Inspect tools, outdated versions, linkers, skip-cache, and disk
   tach setup                           Print global install & mbx setup steps
 
 GLOBAL FLAGS & ENV:
   --lang rust|ts|cpp (or TACH_LANG)    Override project language auto-detection
   TACH_LINKER=wild|mold|lld|default    Override fast linker injection (auto wild->mold->lld on Linux)
   TACH_NO_FALLBACK=1                   Disable automatic Blaze / ftl-ts / ftlc fallback
+  TACH_NO_PROMPT=1                     Never offer to install missing tools
   TACH_NO_RUSTUP=1                     Skip automatic rustup toolchain install in `tach update`
   TACH_BLAZE, TACH_MBX, TACH_FORGE, TACH_FTL_TS, TACH_FTLC   Explicit binary paths"
     );
@@ -114,8 +118,9 @@ fn current_lang(args: &[String], forced: Option<Lang>) -> Lang {
 }
 
 fn dispatch_check(args: &[String], forced: Option<Lang>) -> ExitCode {
-    let paths = ToolPaths::discover();
-    match current_lang(args, forced) {
+    let lang = current_lang(args, forced);
+    let paths = discover_or_offer(lang, Task::Check, args);
+    match lang {
         Lang::Rust => run_rust_check(&paths, args),
         Lang::TypeScript => ts::run_ts_check(&paths, args),
         Lang::Cpp => cpp::run_cpp_check(&paths, args),
@@ -123,8 +128,9 @@ fn dispatch_check(args: &[String], forced: Option<Lang>) -> ExitCode {
 }
 
 fn dispatch_build(args: &[String], forced: Option<Lang>) -> ExitCode {
-    let paths = ToolPaths::discover();
-    match current_lang(args, forced) {
+    let lang = current_lang(args, forced);
+    let paths = discover_or_offer(lang, Task::Build, args);
+    match lang {
         Lang::Rust => run_rust_build(&paths, args),
         Lang::TypeScript => ts::run_ts_build(&paths, args, false),
         Lang::Cpp => cpp::run_cpp_build(&paths, args, false, false),
@@ -132,8 +138,9 @@ fn dispatch_build(args: &[String], forced: Option<Lang>) -> ExitCode {
 }
 
 fn dispatch_test(args: &[String], forced: Option<Lang>) -> ExitCode {
-    let paths = ToolPaths::discover();
-    match current_lang(args, forced) {
+    let lang = current_lang(args, forced);
+    let paths = discover_or_offer(lang, Task::Test, args);
+    match lang {
         Lang::Rust => run_rust_test(&paths, args),
         Lang::TypeScript => ts::run_ts_test(&paths, args),
         Lang::Cpp => cpp::run_cpp_test(&paths, args),
@@ -141,8 +148,9 @@ fn dispatch_test(args: &[String], forced: Option<Lang>) -> ExitCode {
 }
 
 fn dispatch_release(args: &[String], forced: Option<Lang>) -> ExitCode {
-    let paths = ToolPaths::discover();
-    match current_lang(args, forced) {
+    let lang = current_lang(args, forced);
+    let paths = discover_or_offer(lang, Task::Release, args);
+    match lang {
         Lang::Rust => run_rust_release(&paths, args),
         Lang::TypeScript => ts::run_ts_build(&paths, args, false),
         Lang::Cpp => cpp::run_cpp_build(&paths, args, true, false),
@@ -315,6 +323,17 @@ fn run_bench(args: &[String], forced: Option<Lang>) -> ExitCode {
         return ExitCode::from(2);
     }
     let lang = current_lang(&args[1..], forced);
+    // Any question about missing tools comes before the clock starts.
+    let task = match args[0].as_str() {
+        "check" => Some(Task::Check),
+        "build" => Some(Task::Build),
+        "test" => Some(Task::Test),
+        "release" => Some(Task::Release),
+        _ => None,
+    };
+    if let Some(task) = task {
+        discover_or_offer(lang, task, &args[1..]);
+    }
     let t0 = Instant::now();
     let code = match args[0].as_str() {
         "check" => dispatch_check(&args[1..], Some(lang)),
@@ -466,7 +485,15 @@ fn exit_code_from_status(code: Option<i32>) -> ExitCode {
     }
 }
 
-fn run_doctor() -> ExitCode {
+fn run_doctor(args: &[String]) -> ExitCode {
+    let online = match args {
+        [] => false,
+        [flag] if flag == "--online" => true,
+        _ => {
+            eprintln!("usage: tach doctor [--online]");
+            return ExitCode::from(2);
+        }
+    };
     let paths = ToolPaths::discover();
     let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     let detected = detect_lang(&cwd, &[], None);
@@ -533,6 +560,8 @@ fn run_doctor() -> ExitCode {
     print_tool("ftlc   ", paths.ftlc.as_deref());
     print_tool("cc     ", paths.cc.as_deref());
     print_tool("c++    ", paths.cxx.as_deref());
+
+    outdated::print_report(&paths, online);
 
     for tool in ["blaze", "ftl-ts"] {
         let skips = list_skips(tool);

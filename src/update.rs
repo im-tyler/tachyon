@@ -355,7 +355,43 @@ const STAMP: &str = ".tach-sha256";
 
 /// Whether `dest` was installed from the archive with this digest.
 fn is_current(dest: &Path, stamp: &Path, sha256: &str) -> bool {
-    dest.exists() && fs::read_to_string(stamp).is_ok_and(|s| s.trim() == sha256)
+    dest.exists()
+        && fs::read_to_string(stamp).is_ok_and(|s| s.split_whitespace().next() == Some(sha256))
+}
+
+/// The record of an install: the digest, then the release it came from.
+fn stamp_text(sha256: &str, tag: &str) -> String {
+    format!("{sha256} {tag}\n")
+}
+
+fn binary_stamp(dest: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sha256", dest.display()))
+}
+
+/// The release a single-file tool was installed from. Records written before
+/// 0.3.3 hold only the digest, which names the pinned release if it matches.
+pub fn installed_tag(binary: &Path) -> Option<String> {
+    let text = fs::read_to_string(binary_stamp(binary)).ok()?;
+    let mut words = text.split_whitespace();
+    let sha256 = words.next()?;
+    words.next().map(str::to_string).or_else(|| {
+        crate::pins::PINS
+            .iter()
+            .find(|p| p.sha256 == sha256)
+            .map(|p| p.tag.to_string())
+    })
+}
+
+/// Whether `tach update` has anything for this language on this platform.
+pub fn has_prebuilt(lang: crate::detect::Lang) -> bool {
+    match lang {
+        crate::detect::Lang::Rust => target_triple().is_some(),
+        _ => ftl_platform_suffix().is_some(),
+    }
+}
+
+pub fn fetch_latest_tag(repo: &str) -> Option<String> {
+    fetch_latest_release(repo).map(|r| r.tag)
 }
 
 /// Put `new` in the place of `dest`, which stays as it was if that fails.
@@ -393,7 +429,7 @@ fn update_single_binary(
             }
         };
 
-    let stamp = PathBuf::from(format!("{}.sha256", dest.display()));
+    let stamp = binary_stamp(dest);
     if !opts.force && is_current(dest, &stamp, &expected_sha256) {
         println!("  [ok]   {name} {tag} (already installed)");
         return true;
@@ -442,7 +478,7 @@ fn update_single_binary(
         return false;
     }
 
-    let _ = fs::write(&stamp, &expected_sha256);
+    let _ = fs::write(&stamp, stamp_text(&expected_sha256, &tag));
     println!("  [ok]   {name} {tag} (sha256 verified)");
     true
 }
@@ -510,7 +546,7 @@ fn update_tarball(
         return false;
     }
 
-    let _ = fs::write(tmp_dir.join(STAMP), &expected_sha256);
+    let _ = fs::write(tmp_dir.join(STAMP), stamp_text(&expected_sha256, &tag));
     if let Err(e) = replace_dir(&tmp_dir, dest) {
         eprintln!("  [fail] {name}: could not replace {}: {e}", dest.display());
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -524,7 +560,7 @@ fn update_tarball(
 fn fetch_latest_release(repo: &str) -> Option<ReleaseInfo> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let out = Command::new("curl")
-        .args(["-fsSL", "-A", "tachyon-build/0.3", &url])
+        .args(["-fsSL", "--max-time", "20", "-A", "tachyon-build/0.3", &url])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -860,7 +896,7 @@ mod tests {
         fs::write(dest.join("old-file"), "").unwrap();
         assert!(!is_current(&dest, &dest.join(STAMP), "abc"));
 
-        fs::write(new.join(STAMP), "abc").unwrap();
+        fs::write(new.join(STAMP), stamp_text("abc", "v1")).unwrap();
         replace_dir(&new, &dest).unwrap();
         assert!(!dest.join("old-file").exists());
         assert!(is_current(&dest, &dest.join(STAMP), "abc"));
@@ -869,6 +905,20 @@ mod tests {
         // A failed swap leaves the working install in place.
         assert!(replace_dir(&dir.join("missing"), &dest).is_err());
         assert!(is_current(&dest, &dest.join(STAMP), "abc"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembers_which_release_was_installed() {
+        let dir = std::env::temp_dir().join(format!("tach-tag-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ftl-ts");
+        assert_eq!(installed_tag(&bin), None);
+        fs::write(binary_stamp(&bin), stamp_text("abc", "0.5.8")).unwrap();
+        assert_eq!(installed_tag(&bin).as_deref(), Some("0.5.8"));
+        let pin = crate::pins::PINS[0];
+        fs::write(binary_stamp(&bin), pin.sha256).unwrap();
+        assert_eq!(installed_tag(&bin).as_deref(), Some(pin.tag));
         let _ = fs::remove_dir_all(&dir);
     }
 

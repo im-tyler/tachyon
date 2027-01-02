@@ -436,7 +436,7 @@ fn ensure_wild_ld_shim(_wild_path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn find_linker_binary(name: &str, tools_root: Option<&Path>) -> Option<PathBuf> {
+pub fn find_linker_binary(name: &str, tools_root: Option<&Path>) -> Option<PathBuf> {
     // 1. Check PATH first (system-installed wild/mold/lld)
     if let Some(p) = find_on_path(name) {
         return Some(p);
