@@ -3,31 +3,38 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Walk up from `start` to find the outermost directory containing `marker` (e.g. `Cargo.toml` or `tsconfig.json`).
-fn find_marker_root(start: &Path, marker: &str) -> PathBuf {
-    let mut cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
-    let mut found = None;
-    loop {
-        if cur.join(marker).is_file() {
-            found = Some(cur.clone());
-        }
-        if !cur.pop() {
-            break;
-        }
+/// `p` with links and `..` resolved, in the plain form other tools accept
+/// (Windows resolves to `\\?\C:\...`, which many do not).
+pub fn real_path(p: &Path) -> PathBuf {
+    let real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    match real.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+        _ => real,
     }
-    found.unwrap_or_else(|| start.to_path_buf())
 }
 
 /// Walk up from `start` to the nearest directory containing `marker`.
 pub fn find_nearest_root(start: &Path, marker: &str) -> Option<PathBuf> {
-    let cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
-    cur.ancestors()
+    real_path(start)
+        .ancestors()
         .find(|d| d.join(marker).is_file())
         .map(Path::to_path_buf)
 }
 
+/// The Cargo workspace `start` is in: the nearest manifest with a
+/// `[workspace]` table, else the nearest manifest, else `start`.
 pub fn find_workspace_root(start: &Path) -> PathBuf {
-    find_marker_root(start, "Cargo.toml")
+    let Some(package) = find_nearest_root(start, "Cargo.toml") else {
+        return start.to_path_buf();
+    };
+    package
+        .ancestors()
+        .find(|d| {
+            fs::read_to_string(d.join("Cargo.toml"))
+                .is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("[workspace")))
+        })
+        .map(Path::to_path_buf)
+        .unwrap_or(package)
 }
 
 fn cache_file_path(tool: &str) -> Option<PathBuf> {

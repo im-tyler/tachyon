@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use cache::{clear_skip, find_workspace_root, is_skipped, list_skips, record_skip};
+use cache::{clear_skip, find_nearest_root, find_workspace_root, is_skipped, list_skips, record_skip};
 use detect::{Lang, detect_lang, extract_lang_flag};
 use linker::{
     apply_fast_linker, build_target, cargo_config_target_dir, detect_fast_linker, is_host_target,
@@ -169,6 +169,11 @@ fn run_rust_check(paths: &ToolPaths, args: &[String]) -> ExitCode {
     let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     let base = match scope {
         CheckScope::Dir(d) => cwd.join(d),
+        CheckScope::File(f) => cwd
+            .join(f)
+            .parent()
+            .and_then(|d| find_nearest_root(d, "Cargo.toml"))
+            .unwrap_or(cwd),
         _ => cwd,
     };
     // What cargo is asked instead. It has no notion of checking one file.
@@ -179,13 +184,13 @@ fn run_rust_check(paths: &ToolPaths, args: &[String]) -> ExitCode {
         }
         let mut cargs = vec!["check".to_string()];
         match scope {
-            CheckScope::CargoArgs => cargs.extend_from_slice(&clean_args),
-            CheckScope::Dir(_) => {
+            CheckScope::CargoArgs => cargs.extend(without_flags(&clean_args, &["--fresh"])),
+            CheckScope::Dir(_) | CheckScope::File(_) => {
+                if single_file {
+                    eprintln!("[tach] cargo cannot check a single file, so its whole package is checked");
+                }
                 cargs.push("--manifest-path".to_string());
                 cargs.push(base.join("Cargo.toml").to_string_lossy().into_owned());
-            }
-            CheckScope::File(_) => {
-                eprintln!("[tach] cargo cannot check a single file, so the whole package is checked");
             }
             CheckScope::Workspace => {}
         }

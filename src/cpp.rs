@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
@@ -63,11 +63,12 @@ pub fn run_cpp_check(paths: &ToolPaths, args: &[String]) -> ExitCode {
 }
 
 /// Compile each source on its own, without linking: a file needs no `main`
-/// to be correct. Returns the first failure, or the last success.
+/// to be correct. Stops at the first failure; the
+/// output is that of every file compiled.
 fn ftlc_check_each(ftlc: &Path, args: &[String]) -> io::Result<std::process::Output> {
     let (sources, flags) = split_sources(args);
     let tmp = env::temp_dir().join(format!("tach-ftlc-check-{}.o", std::process::id()));
-    let mut last = None;
+    let mut all: Option<std::process::Output> = None;
     for src in sources {
         let out = Command::new(ftlc)
             .args(&flags)
@@ -77,13 +78,17 @@ fn ftlc_check_each(ftlc: &Path, args: &[String]) -> io::Result<std::process::Out
             .arg(&tmp)
             .output();
         let _ = std::fs::remove_file(&tmp);
-        let out = out?;
+        let mut out = out?;
+        if let Some(before) = all.take() {
+            out.stdout.splice(0..0, before.stdout);
+            out.stderr.splice(0..0, before.stderr);
+        }
         if !out.status.success() {
             return Ok(out);
         }
-        last = Some(out);
+        all = Some(out);
     }
-    last.ok_or_else(|| io::Error::other("no source files"))
+    all.ok_or_else(|| io::Error::other("no source files"))
 }
 
 /// Source files, and the flags that matter to compiling them (`-c`, `-o` and
@@ -206,13 +211,56 @@ pub fn run_cpp_test(paths: &ToolPaths, args: &[String]) -> ExitCode {
             };
             let mut cmd = vec!["make".to_string(), target.to_string()];
             cmd.extend_from_slice(args);
-            run_project_command(paths, &cmd, &root)
+            run_make_test(paths, &cmd, &root)
         }
         None => {
             eprintln!("[tach] no CMakeLists.txt or Makefile here, so there are no tests to run");
             ExitCode::from(2)
         }
     }
+}
+
+/// Run `make <target>`, and fail when make says it had nothing to do.
+fn run_make_test(paths: &ToolPaths, cmd: &[String], dir: &Path) -> ExitCode {
+    // Only a target that exists as a file can be "up to date"; keep the
+    // terminal attached (colours, progress) for every other one.
+    if !dir.join(&cmd[1]).exists() {
+        return run_project_command(paths, cmd, dir);
+    }
+    let t0 = Instant::now();
+    let child = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .current_dir(dir)
+        .env("LC_MESSAGES", "C")
+        .stdout(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => return finish("make", Err(e), t0),
+    };
+    let mut idle = false;
+    if let Some(out) = child.stdout.take() {
+        for line in io::BufReader::new(out).split(b'\n').map_while(Result::ok) {
+            idle |= says_up_to_date(&String::from_utf8_lossy(&line), &cmd[1]);
+            let _ = io::stdout().write_all(&line);
+            let _ = io::stdout().write_all(b"\n");
+        }
+    }
+    let code = finish("make", child.wait(), t0);
+    if idle && code == ExitCode::SUCCESS {
+        eprintln!(
+            "[tach] make ran no tests: `{0}` is also a file or directory here (add `.PHONY: {0}`)",
+            cmd[1]
+        );
+        return ExitCode::FAILURE;
+    }
+    code
+}
+
+/// "make: `test' is up to date." (quotes differ between versions)
+fn says_up_to_date(line: &str, target: &str) -> bool {
+    let quoted = ["`", "'"].iter().any(|q| line.contains(&format!("{q}{target}'")));
+    line.contains("make") && quoted && (line.contains("is up to date") || line.contains("Nothing to be done"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +274,7 @@ fn find_project() -> Option<(PathBuf, Project)> {
 }
 
 /// The project `cwd` is in. CMake projects have a `CMakeLists.txt` in most of
-/// their directories: theirs is the one with the configured `build`, else the
+/// their directories: theirs is the nearest with a configured `build`, else the
 /// topmost of the unbroken chain.
 fn project_above(cwd: &Path) -> Option<(PathBuf, Project)> {
     let is_cmake = |d: &Path| d.join("CMakeLists.txt").is_file();
@@ -235,10 +283,10 @@ fn project_above(cwd: &Path) -> Option<(PathBuf, Project)> {
         return Some((start.to_path_buf(), Project::Make));
     }
     let chain: Vec<&Path> = start.ancestors().take_while(|d| is_cmake(d)).collect();
-    let root = chain
-        .iter()
-        .find(|d| d.join("build/CMakeCache.txt").is_file())
-        .or(chain.last())?;
+    let root = start
+        .ancestors()
+        .find(|d| is_cmake(d) && d.join("build/CMakeCache.txt").is_file())
+        .or(chain.last().copied())?;
     Some((root.to_path_buf(), Project::CMake))
 }
 
@@ -288,16 +336,19 @@ fn pick_test_target(
         let Some((at, needs)) = rule else {
             continue;
         };
-        if exists(target) && !phony.contains(&target) {
+        let has_needs = !needs.trim_matches(':').trim().is_empty();
+        // With prerequisites it depends on them: `run_make_test` sees to it.
+        if exists(target) && !phony.contains(&target) && !has_needs {
             return Err(format!(
                 "a file or directory named `{target}` makes `make {target}` do nothing (add `.PHONY: {target}`)"
             ));
         }
+        // The comment is there whatever `.RECIPEPREFIX` is.
         let has_recipe = lines[at + 1..]
             .iter()
             .take_while(|l| !l.is_empty())
-            .any(|l| l.starts_with('\t'));
-        if !has_recipe && needs.trim_matches(':').trim().is_empty() {
+            .any(|l| l.starts_with('\t') || l.contains("to execute"));
+        if !has_recipe && !has_needs {
             return Err(format!("the Makefile's `{target}` target is empty"));
         }
         return Ok(target);
@@ -477,6 +528,10 @@ mod tests {
         // One that hides the target is fine only for a phony target.
         let db = "test:\n\t./run\n";
         assert!(pick_test_target(db, |_| true).is_err());
+        assert!(pick_test_target("test: all\n\t./run\n", |_| true).is_ok());
+        assert!(says_up_to_date("make: `test' is up to date.", "test"));
+        assert!(says_up_to_date("make: 'test' is up to date.", "test"));
+        assert!(!says_up_to_date("make: 'tests' is up to date.", "test"));
         assert!(pick_test_target(&format!(".PHONY: all test\n\n{db}"), |_| true).is_ok());
     }
 
@@ -497,6 +552,12 @@ mod tests {
         for d in [dir.clone(), dir.join("src"), sub.clone()] {
             std::fs::write(d.join("CMakeLists.txt"), "").unwrap();
         }
+        assert_eq!(project_above(&sub), Some((dir.clone(), Project::CMake)));
+
+        // `add_subdirectory(src/lib)`: nothing in `src`, but a configured build.
+        std::fs::remove_file(dir.join("src/CMakeLists.txt")).unwrap();
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("build/CMakeCache.txt"), "").unwrap();
         assert_eq!(project_above(&sub), Some((dir.clone(), Project::CMake)));
 
         let cache = |text: &str| {

@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cache::find_workspace_root;
-use crate::linker::{build_target, flags_source, is_host_target};
+use crate::cache::{find_workspace_root, real_path};
+use crate::linker::{build_target, cargo_config_files, flags_source, is_host_target};
 
 /// Why Blaze's answer could differ from `cargo check` here. Blaze checks types
 /// and borrows for the host with its own settings: it runs no rustc lints and
@@ -22,56 +22,90 @@ pub fn blaze_mismatch(base: &Path) -> Option<String> {
         return Some(format!("the build target is {t}"));
     }
 
-    let root = find_workspace_root(base);
-    let mut needs_nightly = None;
-    let mut files = Vec::new();
-    collect_sources(&root, &mut files);
-    for path in files {
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let shown = || path.strip_prefix(&root).unwrap_or(&path).display().to_string();
-        if path.extension().is_some_and(|e| e == "toml") {
-            if manifest_denies_lints(&text) {
-                return Some(format!("{} denies lints", shown()));
-            }
-        } else {
-            if source_denies_lints(&text) {
-                return Some(format!("{} denies lints", shown()));
-            }
-            if needs_nightly.is_none() && uses_feature_gate(&text) {
-                needs_nightly = Some(shown());
-            }
-        }
+    let denies_warnings = env::var("CARGO_BUILD_WARNINGS").is_ok_and(|v| v == "deny")
+        || cargo_config_files(base)
+            .iter()
+            .filter_map(|p| fs::read_to_string(p).ok())
+            .any(|t| toml_value(&t, "build", "warnings").as_deref() == Some("deny"));
+    if denies_warnings {
+        return Some("cargo is configured to deny warnings".into());
     }
 
+    let root = find_workspace_root(base);
+    let files = workspace_files(&root, true);
+    let found = scan(&files);
+    let shown = |p: &Path| p.strip_prefix(&root).unwrap_or(p).display().to_string();
+    if let Some(p) = &found.denies_lints {
+        return Some(format!("{} denies lints", shown(p)));
+    }
     let wanted = min_rust_version(&root);
-    if needs_nightly.is_none() && wanted.is_none() {
+    if found.feature_gate.is_none() && wanted.is_none() {
         return None;
     }
     let version = rustc_version_in(base)?;
-    if let Some(file) = needs_nightly
+    if let Some(p) = &found.feature_gate
         && !version.contains("nightly")
         && !version.contains("dev")
     {
-        return Some(format!("{file} uses #![feature] and rustc is {version}"));
+        return Some(format!("{} uses #![feature] and rustc is {version}", shown(p)));
     }
     wanted
         .filter(|w| *w > parse_version(&version))
         .map(|_| format!("the project needs a newer rustc than {version}"))
 }
 
+#[derive(Default)]
+struct Findings {
+    denies_lints: Option<PathBuf>,
+    feature_gate: Option<PathBuf>,
+}
+
+/// Read the files on all cores: this runs before every check.
+fn scan(files: &[PathBuf]) -> Findings {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let chunk = files.len().div_ceil(workers).max(64);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| scope.spawn(|| scan_part(part)))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .fold(Findings::default(), |all, f| Findings {
+                denies_lints: all.denies_lints.or(f.denies_lints),
+                feature_gate: all.feature_gate.or(f.feature_gate),
+            })
+    })
+}
+
+fn scan_part(files: &[PathBuf]) -> Findings {
+    let mut found = Findings::default();
+    for path in files {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let manifest = path.extension().is_some_and(|e| e == "toml");
+        if (manifest && manifest_denies_lints(&text)) || (!manifest && source_denies_lints(&text)) {
+            found.denies_lints = Some(path.clone());
+            break;
+        }
+        if !manifest && found.feature_gate.is_none() && uses_feature_gate(&text) {
+            found.feature_gate = Some(path.clone());
+        }
+    }
+    found
+}
+
 /// The highest `rust-version` any manifest of the workspace states.
 pub fn min_rust_version(root: &Path) -> Option<Vec<u64>> {
-    let mut files = Vec::new();
-    collect_manifests(root, &mut files);
-    files
+    workspace_files(root, false)
         .iter()
         .filter_map(|p| fs::read_to_string(p).ok())
-        .filter_map(|t| {
-            toml_value(&t, "package", "rust-version")
-                .or_else(|| toml_value(&t, "workspace.package", "rust-version"))
+        .flat_map(|t| {
+            ["package", "workspace.package"].map(|table| toml_value(&t, table, "rust-version"))
         })
+        .flatten()
         .map(|v| parse_version(&v))
         .max()
 }
@@ -132,6 +166,10 @@ pub fn toml_value(contents: &str, section: &str, key: &str) -> Option<String> {
         };
         let v = v.trim();
         if full == wanted {
+            // `rust-version = { workspace = true }` names no value itself.
+            if v.starts_with('{') {
+                continue;
+            }
             let v = v.trim_matches(['"', '\'']).trim();
             return (!v.is_empty()).then(|| v.to_string());
         }
@@ -195,21 +233,49 @@ fn uses_feature_gate(text: &str) -> bool {
         .any(|l| l.trim_start().starts_with("#![feature("))
 }
 
-fn collect_manifests(root: &Path, out: &mut Vec<PathBuf>) {
-    walk(root, &mut |p| {
-        if p.file_name().is_some_and(|n| n == "Cargo.toml") {
-            out.push(p);
+/// The manifests (and sources) of a workspace and of the local packages its
+/// manifests name by `path`, which may lie outside it.
+fn workspace_files(root: &Path, sources: bool) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut roots = vec![real_path(root)];
+    let mut next = 0;
+    while next < roots.len() {
+        let first_new = files.len();
+        walk(&roots[next].clone(), &mut |p| {
+            if p.file_name().is_some_and(|n| n == "Cargo.toml")
+                || (sources && p.extension().is_some_and(|e| e == "rs"))
+            {
+                files.push(p);
+            }
+        });
+        for manifest in files[first_new..].iter().filter(|p| p.ends_with("Cargo.toml")) {
+            let text = fs::read_to_string(manifest).unwrap_or_default();
+            for dep in path_dependencies(&text) {
+                let dir = real_path(&manifest.with_file_name("").join(dep));
+                if dir.join("Cargo.toml").is_file() && !roots.iter().any(|r| dir.starts_with(r)) {
+                    roots.push(dir);
+                }
+            }
         }
-    });
+        next += 1;
+    }
+    files
 }
 
-fn collect_sources(root: &Path, out: &mut Vec<PathBuf>) {
-    walk(root, &mut |p| {
-        if p.extension().is_some_and(|e| e == "rs") || p.file_name().is_some_and(|n| n == "Cargo.toml")
-        {
-            out.push(p);
-        }
-    });
+/// Values of `path = "..."` in a manifest that lead out of its directory.
+fn path_dependencies(manifest: &str) -> Vec<&str> {
+    manifest
+        .lines()
+        .map(strip_toml_comment)
+        .flat_map(|l| l.split([',', '{']))
+        .filter_map(|pair| {
+            let (key, val) = pair.split_once('=')?;
+            let key = key.trim();
+            (key == "path" || key.ends_with(".path"))
+                .then(|| val.trim().trim_end_matches('}').trim().trim_matches(['"', '\'']))
+        })
+        .filter(|p| p.starts_with("..") || Path::new(p).is_absolute())
+        .collect()
 }
 
 /// Files of a workspace that `cargo check` may read: not build output, hidden
@@ -229,8 +295,12 @@ fn walk(dir: &Path, visit: &mut impl FnMut(PathBuf)) {
             visit(entry.path());
         } else if kind.is_dir() {
             let skip = name.starts_with('.')
-                || matches!(name.as_str(), "target" | "node_modules" | "vendor")
-                || (is_package && matches!(name.as_str(), "tests" | "benches" | "examples"));
+                || name == "node_modules"
+                || (is_package
+                    && matches!(
+                        name.as_str(),
+                        "target" | "vendor" | "tests" | "benches" | "examples"
+                    ));
             if !skip {
                 walk(&entry.path(), visit);
             }
@@ -272,6 +342,36 @@ mod tests {
         assert!(source_denies_lints("#![cfg_attr(\n    not(test),\n    deny(warnings)\n)]"));
         assert!(!source_denies_lints("// #![deny(warnings)]\nfn deny() {}"));
         assert!(uses_feature_gate("#![feature(let_chains)]"));
+    }
+
+    #[test]
+    fn follows_path_dependencies_and_reads_every_module() {
+        let dir = env::temp_dir().join(format!("tach-project-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let write = |rel: &str, text: &str| {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "app/Cargo.toml",
+            "[package]\nrust-version = { workspace = true }\n[workspace.package]\nrust-version = \"1.90\"\n[dependencies]\ndep = { path = \"../dep\", version = \"1\" }\n",
+        );
+        write("app/src/target/mod.rs", "");
+        write("app/target/debug/gen.rs", "");
+        write("dep/Cargo.toml", "[package]\n[dependencies.app]\npath = \"../app\"\n");
+        write("dep/src/lib.rs", "#![deny(warnings)]");
+        let names: Vec<String> = workspace_files(&dir.join("app"), true)
+            .iter()
+            .map(|p| p.strip_prefix(real_path(&dir)).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        for wanted in ["app/src/target/mod.rs", "dep/Cargo.toml", "dep/src/lib.rs"] {
+            assert!(names.iter().any(|n| n == wanted), "{wanted}: {names:?}");
+        }
+        assert!(!names.iter().any(|n| n.contains("gen.rs")));
+        assert!(scan(&workspace_files(&dir.join("app"), true)).denies_lints.is_some());
+        assert_eq!(min_rust_version(&dir.join("app")), Some(vec![1, 90, 0]));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

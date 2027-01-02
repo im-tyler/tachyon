@@ -170,6 +170,15 @@ mod unix {
         s.file("check/keep", "");
         let shadowed = s.tach(&["test"]).output().unwrap();
         assert!(!shadowed.status.success(), "{}", text(&shadowed));
+        // ... unless a prerequisite is always rebuilt, and then it does run.
+        s.file("Makefile", "check: all\n\t@echo RAN\n.PHONY: all\nall:\n");
+        let rebuilt = s.tach(&["test"]).output().unwrap();
+        assert!(rebuilt.status.success() && text(&rebuilt).contains("RAN"));
+        s.file("old", "");
+        s.file("check/newer", "");
+        s.file("Makefile", "check: old\n\t@echo RAN\nold:\n");
+        let current = s.tach(&["test"]).output().unwrap();
+        assert_eq!(current.status.success(), text(&current).contains("RAN"));
         s.file("Makefile", ".PHONY: check\ncheck:\n\t@echo RAN\n");
         let phony = s.tach(&["test"]).output().unwrap();
         assert!(phony.status.success() && text(&phony).contains("RAN"));
@@ -306,6 +315,9 @@ mod unix {
             let out = run(&["check", flag], "");
             assert!(out.contains(&format!("mbx check {flag} ")), "{out}");
         }
+        assert!(run(&["check", "--fresh", "-q"], "").contains("mbx check -q "));
+        let file = run(&["check", "src/main.rs"], "-Dwarnings");
+        assert!(file.contains("mbx check --manifest-path "), "{file}");
         assert!(run(&["check"], "-Dwarnings").contains("mbx check"));
 
         s.file("src/main.rs", "#![deny(warnings)]\nfn main() {}\n");
@@ -314,6 +326,8 @@ mod unix {
         plain();
 
         s.file(".cargo/config.toml", "[build]\nrustflags = [\"-Dwarnings\"]\n");
+        assert!(run(&["check"], "").contains("mbx check"));
+        s.file(".cargo/config.toml", "[build]\nwarnings = \"deny\"\n");
         assert!(run(&["check"], "").contains("mbx check"));
         s.file(".cargo/config.toml", "[build]\ntarget = \"wasm32-unknown-unknown\"\n");
         assert!(run(&["check"], "").contains("mbx check"));
@@ -403,16 +417,34 @@ mod unix {
         let s = Sandbox::new("solution");
         s.file(
             "tsconfig.json",
-            "{\n  // vite\n  \"files\": [],\n  \"references\": [{ \"path\": \"./tsconfig.app.json\" }]\n}\n",
+            "{\n  // vite\n  \"files\": [],\n  \"references\": [{ \"path\": \"./tsconfig.app.json\" }, { \"path\": \"./node\" }]\n}\n",
         );
-        s.tool("ftl-ts", "echo \"ftl $*\"");
-        let out = s
-            .tach(&["check"])
-            .env("TACH_FTL_TS", s.root.join("bin/ftl-ts"))
-            .output()
-            .unwrap();
-        let out = text(&out);
-        assert!(out.contains("ftl --build ") && out.contains("--noEmit"), "{out}");
+        s.file("tsconfig.app.json", "{}");
+        s.file("node/tsconfig.json", "{}");
+        // Finds errors in the first project only.
+        s.tool(
+            "ftl-ts",
+            "echo \"ftl $*\"; case \"$*\" in *app.json*) exit 2;; esac",
+        );
+        s.tool("tsgo", "echo \"tsgo $*\"");
+        let check = || {
+            s.tach(&["check"])
+                .env("TACH_FTL_TS", s.root.join("bin/ftl-ts"))
+                .output()
+                .unwrap()
+        };
+        let out = check();
+        let shown = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{shown}");
+        assert!(shown.contains("tsconfig.app.json --noEmit"), "{shown}");
+        assert!(shown.contains("tsconfig.json --noEmit"), "{shown}");
+
+        // Projects that reference each other can only be built in order.
+        s.file("node/tsconfig.json", r#"{"references":[{"path":"../tsconfig.app.json"}]}"#);
+        let out = check();
+        let shown = text(&out);
+        assert!(out.status.success(), "{shown}");
+        assert!(shown.contains("tsgo --build ") && !shown.contains("--noEmit"), "{shown}");
     }
 
     #[test]

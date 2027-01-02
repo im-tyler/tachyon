@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use crate::cache::{clear_skip, find_nearest_root, is_skipped, record_skip};
+use crate::cache::{clear_skip, find_nearest_root, is_skipped, real_path, record_skip};
 use crate::tools::{
     ToolPaths, bun_supports_check, find_in_path, find_local_node_bin, tool_version,
 };
@@ -44,59 +44,73 @@ pub fn run_ts_check(paths: &ToolPaths, args: &[String]) -> ExitCode {
         return run_ts_fallback_check(paths, &clean_args, args);
     }
 
-    let t0 = Instant::now();
-    let check_args = no_emit_args(&cwd, &clean_args);
+    let solution = find_solution(&cwd, &clean_args);
+    if solution.as_ref().is_some_and(|s| s.linked) {
+        return run_ts_fallback_check(paths, &clean_args, args);
+    }
+    let runs = check_runs(solution.as_ref(), &clean_args);
 
     // Watch mode never ends, so its output cannot be collected first.
     if clean_args.iter().any(|a| a == "-w" || a == "--watch") {
-        return exec_passthrough(ftl_ts, &check_args, "ftl-ts --watch");
+        return watch(ftl_ts, "ftl-ts --watch", &runs);
     }
 
-    let mut cmd = Command::new(ftl_ts);
-    cmd.args(&check_args);
-    match cmd.output() {
-        Ok(out) if out.status.success() => {
-            let _ = io::stdout().write_all(&out.stdout);
-            let _ = io::stderr().write_all(&out.stderr);
-            eprintln!("[tach] ftl-ts check ok in {:.2}s", t0.elapsed().as_secs_f64());
-            ExitCode::SUCCESS
-        }
-        Ok(out) => {
-            let code = out.status.code().unwrap_or(1);
-            // Per ftl-ts docs: exit 2 = real TypeScript errors; exit 1 or 70 = unsupported / internal error
-            let no_fallback = env::var("TACH_NO_FALLBACK").as_deref() == Ok("1");
-            if !no_fallback && (code == 1 || code == 70) && has_fallback_checker(paths) {
-                let text = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                // Only a plain check says something about the project itself: a
-                // flag or config ftl-ts rejects must not switch it off for good.
-                let about_project = clean_args.iter().all(|a| a == "--noEmit")
-                    && !is_ftl_usage_error(&text);
-                eprintln!(
-                    "[tach] ftl-ts could not check this (exit {code}, {:.2}s) -> falling back",
-                    t0.elapsed().as_secs_f64()
-                );
-                let result = run_ts_fallback_check(paths, &clean_args, args);
-                // Killed or crashed once, or a project that is itself broken:
-                // nothing to remember.
-                if about_project && out.status.code().is_some() && result == ExitCode::SUCCESS {
-                    record_skip("ftl-ts", &root, &ver);
-                    eprintln!("[tach] ftl-ts is skipped for this project until it updates");
-                }
-                return result;
+    let t0 = Instant::now();
+    let mut worst = 0;
+    for run in &runs {
+        let out = match Command::new(ftl_ts).args(run).output() {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!("[tach] failed to launch ftl-ts ({e}) -> falling back");
+                return run_ts_fallback_check(paths, &clean_args, args);
             }
-            let _ = io::stdout().write_all(&out.stdout);
-            let _ = io::stderr().write_all(&out.stderr);
-            exit_from_code(Some(code))
+        };
+        let code = out.status.code().unwrap_or(1);
+        // Per ftl-ts docs: exit 2 = real TypeScript errors; exit 1 or 70 = unsupported / internal error
+        let no_fallback = env::var("TACH_NO_FALLBACK").as_deref() == Ok("1");
+        if !no_fallback && (code == 1 || code == 70) && has_fallback_checker(paths) {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // Only a plain check says something about the project itself: a
+            // flag or config ftl-ts rejects must not switch it off for good.
+            let about_project =
+                clean_args.iter().all(|a| a == "--noEmit") && !is_ftl_usage_error(&text);
+            eprintln!(
+                "[tach] ftl-ts could not check this (exit {code}, {:.2}s) -> falling back",
+                t0.elapsed().as_secs_f64()
+            );
+            let result = run_ts_fallback_check(paths, &clean_args, args);
+            // Killed or crashed once, or a project that is itself broken:
+            // nothing to remember.
+            if about_project && out.status.code().is_some() && result == ExitCode::SUCCESS {
+                record_skip("ftl-ts", &root, &ver);
+                eprintln!("[tach] ftl-ts is skipped for this project until it updates");
+            }
+            return result;
         }
-        Err(e) => {
-            eprintln!("[tach] failed to launch ftl-ts ({e}) -> falling back");
-            run_ts_fallback_check(paths, &clean_args, args)
-        }
+        let _ = io::stdout().write_all(&out.stdout);
+        let _ = io::stderr().write_all(&out.stderr);
+        worst = worst.max(code);
     }
+    if worst == 0 {
+        eprintln!("[tach] ftl-ts check ok in {:.2}s", t0.elapsed().as_secs_f64());
+    }
+    exit_from_code(Some(worst))
+}
+
+/// Watching several projects at once would need several processes.
+fn watch(bin: &Path, label: &str, runs: &[Vec<String>]) -> ExitCode {
+    let [run] = runs else {
+        eprintln!(
+            "[tach] this tsconfig lists {} projects; watch one with `-p <tsconfig>`",
+            runs.len()
+        );
+        return ExitCode::from(2);
+    };
+    exec_passthrough(bin, run, label)
 }
 
 /// Command-line and tsconfig mistakes (TS5xxx, TS6xxx, TS18xxx) or a missing
@@ -121,7 +135,10 @@ pub fn run_ts_build(paths: &ToolPaths, args: &[String], ship: bool) -> ExitCode 
         .collect();
 
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let build_args = solution_args(&cwd, &clean_args).unwrap_or(clean_args);
+    let build_args = match find_solution(&cwd, &clean_args) {
+        Some(solution) => solution.build_args(),
+        None => clean_args,
+    };
     if use_ftl
         && let Some(ftl_ts) = &paths.ftl_ts
     {
@@ -159,8 +176,31 @@ fn local_compiler(cwd: &Path) -> Option<(PathBuf, &'static str)> {
 
 /// A "solution" tsconfig (`"files": []` plus `references`, as Vite writes)
 /// contains no code itself: compilers pass it without looking at the projects
-/// it lists unless told to `--build`. Returns the arguments that do so.
-fn solution_args(cwd: &Path, args: &[String]) -> Option<Vec<String>> {
+/// it lists.
+#[derive(Debug)]
+struct Solution {
+    config: PathBuf,
+    /// The configs with code, through nested solutions.
+    projects: Vec<PathBuf>,
+    /// Some of them reference others. Checking those needs the declarations
+    /// of what they reference, which only a real `--build` produces.
+    linked: bool,
+    /// The caller's arguments without `-p`.
+    rest: Vec<String>,
+}
+
+impl Solution {
+    fn build_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--build".to_string(),
+            self.config.to_string_lossy().into_owned(),
+        ];
+        args.extend_from_slice(&self.rest);
+        args
+    }
+}
+
+fn find_solution(cwd: &Path, args: &[String]) -> Option<Solution> {
     if args.iter().any(|a| matches!(a.as_str(), "-b" | "--build")) {
         return None;
     }
@@ -177,19 +217,70 @@ fn solution_args(cwd: &Path, args: &[String]) -> Option<Vec<String>> {
         }
     }
     let config = match &project {
-        Some(p) if cwd.join(p).is_dir() => cwd.join(p).join("tsconfig.json"),
-        Some(p) => cwd.join(p),
+        Some(p) => config_file(&cwd.join(p)),
         None => find_nearest_root(cwd, "tsconfig.json")?.join("tsconfig.json"),
     };
     if !is_solution(&fs::read_to_string(&config).ok()?) {
         return None;
     }
-    let mut full = vec![
-        "--build".to_string(),
-        config.to_string_lossy().into_owned(),
-    ];
-    full.extend(rest);
-    Some(full)
+
+    let mut seen = vec![config.clone()];
+    let mut solution = Solution {
+        config,
+        projects: Vec::new(),
+        linked: false,
+        rest,
+    };
+    let mut next = 0;
+    while let Some(config) = seen.get(next).cloned() {
+        next += 1;
+        let text = fs::read_to_string(&config).unwrap_or_default();
+        let references = references(&text);
+        if !is_solution(&text) {
+            solution.linked |= !references.is_empty();
+            solution.projects.push(config.clone());
+        }
+        for r in references {
+            let path = real_path(&config_file(&config.with_file_name("").join(r)));
+            if !seen.contains(&path) {
+                seen.push(path);
+            }
+        }
+    }
+    Some(solution)
+}
+
+/// A project path may name the config or the directory that holds it.
+fn config_file(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.join("tsconfig.json")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// The argument lists of a check that writes nothing: one compiler run, or one
+/// for every project of a solution.
+fn check_runs(solution: Option<&Solution>, args: &[String]) -> Vec<Vec<String>> {
+    let no_emit = |mut args: Vec<String>| {
+        // Last, because `--build` must come first.
+        if !args.iter().any(|a| a == "--noEmit") {
+            args.push("--noEmit".to_string());
+        }
+        args
+    };
+    match solution {
+        None => vec![no_emit(args.to_vec())],
+        Some(s) => s
+            .projects
+            .iter()
+            .map(|p| {
+                let mut run = vec!["-p".to_string(), p.to_string_lossy().into_owned()];
+                run.extend_from_slice(&s.rest);
+                no_emit(run)
+            })
+            .collect(),
+    }
 }
 
 fn is_ts_source(arg: &str) -> bool {
@@ -198,13 +289,28 @@ fn is_ts_source(arg: &str) -> bool {
 
 fn is_solution(tsconfig: &str) -> bool {
     let json = strip_json_comments(tsconfig);
-    let items = |key: &str| {
+    // Whether the list is there, and then whether it has entries.
+    let filled = |key: &str| {
         find_top_level_container(&json, key, b'[')
             .map(|a| !a.trim_matches(['[', ']']).trim().is_empty())
     };
-    items("files") == Some(false)
-        && items("references") == Some(true)
-        && items("include") != Some(true)
+    let (files, include) = (filled("files"), filled("include"));
+    files != Some(true)
+        && include != Some(true)
+        && (files == Some(false) || include == Some(false))
+        && !references(tsconfig).is_empty()
+}
+
+/// The `path` of each entry in `references`.
+fn references(tsconfig: &str) -> Vec<String> {
+    let json = strip_json_comments(tsconfig);
+    let Some(list) = find_top_level_container(&json, "references", b'[') else {
+        return Vec::new();
+    };
+    list.split('{')
+        .skip(1)
+        .filter_map(|entry| extract_top_level_string(&format!("{{{entry}"), "path"))
+        .collect()
 }
 
 fn strip_json_comments(text: &str) -> String {
@@ -241,15 +347,6 @@ fn strip_json_comments(text: &str) -> String {
         }
     }
     out
-}
-
-/// Arguments for a check that writes nothing. `--build` must come first.
-fn no_emit_args(cwd: &Path, args: &[String]) -> Vec<String> {
-    let mut full = solution_args(cwd, args).unwrap_or_else(|| args.to_vec());
-    if !full.iter().any(|a| a == "--noEmit") {
-        full.push("--noEmit".to_string());
-    }
-    full
 }
 
 /// How a TypeScript project runs its tests.
@@ -355,7 +452,7 @@ fn has_fallback_checker(paths: &ToolPaths) -> bool {
 fn run_ts_fallback_check(paths: &ToolPaths, clean_args: &[String], raw_args: &[String]) -> ExitCode {
     let want = |flag: &str| raw_args.iter().any(|a| a == flag);
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let check_args = no_emit_args(&cwd, clean_args);
+    let solution = find_solution(&cwd, clean_args);
 
     let named = |bin: &str, global: &Option<PathBuf>, forced: bool| {
         if forced {
@@ -368,21 +465,22 @@ fn run_ts_fallback_check(paths: &ToolPaths, clean_args: &[String], raw_args: &[S
         named("tsgo", &paths.tsgo, paths.tsgo_forced).map(|p| (p, "tsgo"))
     } else if want("--tsc") {
         named("tsc", &paths.tsc, paths.tsc_forced).map(|p| (p, "tsc"))
-    } else if want("--bun") {
-        None
     } else {
-        official_compiler(paths, &cwd)
+        None
     };
+    // A compiler asked for by name but not installed is replaced, not an error.
+    let named_found = official.is_some();
+    let official = official.or_else(|| official_compiler(paths, &cwd));
 
     // `bun check` has no --build, so it cannot follow a solution's references.
     let bun = paths
         .bun
         .as_ref()
-        .filter(|_| !want("--tsgo") && !want("--tsc") && solution_args(&cwd, clean_args).is_none());
+        .filter(|_| !named_found && solution.is_none());
     let global_tsc_only = official.as_ref().is_some_and(|(p, label)| {
         *label == "tsc" && !paths.tsc_forced && paths.tsc.as_ref() == Some(p)
     });
-    if (official.is_none() || global_tsc_only)
+    if (official.is_none() || global_tsc_only || want("--bun"))
         && let Some(bun) = bun
         && bun_supports_check(bun)
     {
@@ -391,7 +489,24 @@ fn run_ts_fallback_check(paths: &ToolPaths, clean_args: &[String], raw_args: &[S
         return exec_passthrough(bun, &bargs, "bun check");
     }
     if let Some((bin, label)) = official {
-        return exec_passthrough(&bin, &check_args, &format!("{label} --noEmit"));
+        if let Some(s) = solution.as_ref().filter(|s| s.linked) {
+            eprintln!(
+                "[tach] these projects reference each other, so checking them means building them -> {label} --build"
+            );
+            return exec_passthrough(&bin, &s.build_args(), &format!("{label} --build"));
+        }
+        let runs = check_runs(solution.as_ref(), clean_args);
+        if clean_args.iter().any(|a| a == "-w" || a == "--watch") {
+            return watch(&bin, label, &runs);
+        }
+        let mut result = ExitCode::SUCCESS;
+        for run in &runs {
+            let code = exec_passthrough(&bin, run, &format!("{label} --noEmit"));
+            if code != ExitCode::SUCCESS {
+                result = code;
+            }
+        }
+        return result;
     }
 
     eprintln!(
@@ -458,6 +573,11 @@ mod tests {
         assert!(!is_solution(r#"{"files":["a.ts"],"references":[{"path":"b"}]}"#));
         assert!(!is_solution(r#"{"references":[{"path":"b"}]}"#));
         assert!(!is_solution(r#"{"files":[]}"#));
+        assert!(is_solution(r#"{"include":[],"references":[{"path":"b"}]}"#));
+        assert_eq!(
+            references(r#"{"references":[{"path":"./a"},{"prepend":true,"path":"b"}]}"#),
+            ["./a", "b"]
+        );
         assert_eq!(
             strip_json_comments(r#"{"a":"http://x/*y*/"}"#),
             r#"{"a":"http://x/*y*/"}"#
