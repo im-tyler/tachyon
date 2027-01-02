@@ -165,6 +165,15 @@ pub fn run_cpp_test(paths: &ToolPaths, args: &[String]) -> ExitCode {
             eprintln!("[tach] this Makefile has no `test` or `check` target, so no tests were run");
             return ExitCode::FAILURE;
         };
+        // Exit 0 from `-q`: make would do nothing, typically because a file or
+        // directory of that name exists and the target is not `.PHONY`.
+        let idle = Command::new("make").args(["-q", target]).args(args).output();
+        if idle.is_ok_and(|o| o.status.success()) {
+            eprintln!(
+                "[tach] `make {target}` has nothing to run, so no tests were run (if `{target}` is also a file or directory, add `.PHONY: {target}`)"
+            );
+            return ExitCode::FAILURE;
+        }
         let mut cmd = vec!["make".to_string(), target.to_string()];
         cmd.extend_from_slice(args);
         return run_project_command(paths, &cmd);

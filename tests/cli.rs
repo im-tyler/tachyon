@@ -164,6 +164,14 @@ mod unix {
         let passing = s.tach(&["test"]).output().unwrap();
         assert!(passing.status.success(), "{}", text(&passing));
         assert!(text(&passing).contains("RAN"));
+
+        // A directory named like the target makes `make` skip it silently.
+        s.file("check/keep", "");
+        let shadowed = s.tach(&["test"]).output().unwrap();
+        assert!(!shadowed.status.success(), "{}", text(&shadowed));
+        s.file("Makefile", ".PHONY: check\ncheck:\n\t@echo RAN\n");
+        let phony = s.tach(&["test"]).output().unwrap();
+        assert!(phony.status.success() && text(&phony).contains("RAN"));
     }
 
     #[test]
