@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Walk up from `start` to find the outermost directory containing `marker` (e.g. `Cargo.toml` or `tsconfig.json`).
-pub fn find_marker_root(start: &Path, marker: &str) -> PathBuf {
+fn find_marker_root(start: &Path, marker: &str) -> PathBuf {
     let mut cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
     let mut found = None;
     loop {
@@ -16,6 +16,14 @@ pub fn find_marker_root(start: &Path, marker: &str) -> PathBuf {
         }
     }
     found.unwrap_or_else(|| start.to_path_buf())
+}
+
+/// Walk up from `start` to the nearest directory containing `marker`.
+pub fn find_nearest_root(start: &Path, marker: &str) -> Option<PathBuf> {
+    let cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    cur.ancestors()
+        .find(|d| d.join(marker).is_file())
+        .map(Path::to_path_buf)
 }
 
 pub fn find_workspace_root(start: &Path) -> PathBuf {

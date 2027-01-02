@@ -1,6 +1,6 @@
 [package]
 name = "tachyon-build"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Fast build orchestrator for Rust (Blaze/mbx/Forge/Wild/mold), TypeScript (ftl-ts/tsgo/bun/tsc), and C/C++ (ftlc/mbx/clang)"
 license = "MIT OR Apache-2.0"

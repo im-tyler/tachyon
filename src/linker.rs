@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::cache::find_workspace_root;
+use crate::router::{flag_value, tool_args};
 use crate::tools::find_tools_root_opt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +141,11 @@ pub fn apply_fast_linker(cmd: &mut Command) -> Option<LinkerTargetMarker> {
         return None;
     }
 
+    if let Some(source) = project_linker_settings(cmd) {
+        eprintln!("[tach] fast linker off: it would override {source}");
+        return None;
+    }
+
     let has_clang = find_on_path("clang").is_some();
     let wild_shim = if linker.name == "wild" && !has_clang {
         ensure_wild_ld_shim(&linker.path)
@@ -156,6 +162,95 @@ pub fn apply_fast_linker(cmd: &mut Command) -> Option<LinkerTargetMarker> {
         prepend_to_path(cmd, &dir);
     }
     guard
+}
+
+/// The linker is injected through `RUSTFLAGS`, which makes cargo ignore every
+/// `rustflags` setting of `.cargo/config.toml` and its environment forms, and
+/// applies to cross targets too. Returns what would be lost, if anything: the
+/// project's own settings always win over a faster link.
+fn project_linker_settings(cmd: &Command) -> Option<String> {
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if tool_args(&args)
+        .iter()
+        .any(|a| a == "--config" || a.starts_with("--config="))
+    {
+        return Some("settings passed with --config".to_string());
+    }
+    for (key, val) in env::vars_os() {
+        let key = key.to_string_lossy();
+        if !val.is_empty() && is_cargo_flags_env(&key) {
+            return Some(key.into_owned());
+        }
+    }
+
+    let configs: Vec<(PathBuf, String)> = cargo_config_files(&env::current_dir().ok()?)
+        .into_iter()
+        .filter_map(|p| fs::read_to_string(&p).ok().map(|c| (p, c)))
+        .collect();
+    if let Some((path, _)) = configs.iter().find(|(_, c)| config_sets_linker_or_flags(c)) {
+        return Some(format!("the rustflags/linker settings in {}", path.display()));
+    }
+
+    let target = flag_value(&args, "--target")
+        .map(str::to_string)
+        .or_else(|| env::var("CARGO_BUILD_TARGET").ok().filter(|t| !t.is_empty()))
+        .or_else(|| {
+            configs
+                .iter()
+                .find_map(|(_, c)| toml_build_value(c, "target"))
+        });
+    target
+        .filter(|t| !is_host_target(t))
+        .map(|t| format!("the linker of target {t}"))
+}
+
+fn is_cargo_flags_env(key: &str) -> bool {
+    matches!(key, "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS")
+        || (key.starts_with("CARGO_TARGET_")
+            && (key.ends_with("_RUSTFLAGS") || key.ends_with("_LINKER")))
+}
+
+fn is_host_target(target: &str) -> bool {
+    let suffix = if cfg!(target_os = "macos") {
+        "apple-darwin"
+    } else {
+        "unknown-linux-gnu"
+    };
+    target == format!("{}-{suffix}", env::consts::ARCH)
+}
+
+/// Whether a cargo config names `rustflags` or a `linker` as a key, or pulls
+/// in another file that might. Deliberately broad: a false match only costs
+/// link time, a missed one changes what is built.
+fn config_sets_linker_or_flags(contents: &str) -> bool {
+    contents.lines().any(|raw| {
+        let line = raw.split('#').next().unwrap_or("");
+        line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .any(|word| matches!(word, "rustflags" | "linker" | "include"))
+    })
+}
+
+/// The config files cargo reads for a build started in `start`, nearest first,
+/// the one in `CARGO_HOME` last.
+fn cargo_config_files(start: &Path) -> Vec<PathBuf> {
+    let start = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    let mut dirs: Vec<PathBuf> = start.ancestors().map(|d| d.join(".cargo")).collect();
+    let home = env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|h| h.join(".cargo")));
+    if let Some(home) = home
+        && !dirs.contains(&home)
+    {
+        dirs.push(home);
+    }
+    dirs.iter()
+        .flat_map(|d| [d.join("config"), d.join("config.toml")])
+        .filter(|p| p.is_file())
+        .collect()
 }
 
 /// The fast linker rides on `RUSTFLAGS`, which cargo folds into every
@@ -199,11 +294,14 @@ fn note_target_dir(target: &Path, linker: &'static str) -> LinkerTargetMarker {
 /// `build.target-dir`, else `<workspace>/target` when running cargo/forge
 /// directly (not `mbx`, which manages its own cache target dir).
 fn target_dir(cmd: &Command) -> Option<PathBuf> {
-    if let Some(p) = target_dir_from_args(cmd.get_args()) {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Some(p) = flag_value(&args, "--target-dir")
+        && !p.trim().is_empty()
+    {
+        return Some(PathBuf::from(p.trim()));
     }
     if let Ok(p) = env::var("CARGO_TARGET_DIR")
         && !p.trim().is_empty()
@@ -228,72 +326,31 @@ fn target_dir(cmd: &Command) -> Option<PathBuf> {
     None
 }
 
-fn target_dir_from_args(args: std::process::CommandArgs<'_>) -> Option<String> {
-    let mut pending = false;
-    for a in args {
-        if pending {
-            return Some(a.to_string_lossy().to_string());
-        }
-        if a == "--" {
-            break;
-        }
-        if a == "--target-dir" {
-            pending = true;
-        } else if let Some(v) = a.to_str().and_then(|s| s.strip_prefix("--target-dir=")) {
-            return Some(v.to_string());
-        }
-    }
-    None
-}
-
-/// Walk up from `start` looking for `.cargo/config(.toml)` with `[build] target-dir`.
+/// `[build] target-dir` of the nearest cargo config that sets it.
 pub fn cargo_config_target_dir(start: &Path) -> Option<PathBuf> {
-    let mut cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
-    loop {
-        for rel in [".cargo/config.toml", ".cargo/config"] {
-            let p = cur.join(rel);
-            if let Ok(contents) = fs::read_to_string(&p)
-                && let Some(raw) = toml_build_target_dir(&contents)
-            {
-                let path = PathBuf::from(raw);
-                return Some(if path.is_absolute() {
-                    path
-                } else {
-                    cur.join(path)
-                });
-            }
-        }
-        if !cur.pop() {
-            break;
-        }
-    }
-    None
+    cargo_config_files(start).into_iter().find_map(|p| {
+        let raw = toml_build_value(&fs::read_to_string(&p).ok()?, "target-dir")?;
+        // Relative to the directory that holds `.cargo`.
+        Some(p.parent()?.parent()?.join(raw))
+    })
 }
 
-pub fn toml_build_target_dir(contents: &str) -> Option<String> {
+/// A string value under `[build]`.
+pub fn toml_build_value(contents: &str, wanted: &str) -> Option<String> {
     let mut in_build = false;
     for raw_line in contents.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
         if line.starts_with('[') && line.ends_with(']') {
             in_build = line == "[build]";
             continue;
         }
-        if in_build
-            && let Some((key, val)) = line.split_once('=')
-            && key.trim() == "target-dir"
+        if let Some((key, val)) = line.split_once('=')
+            && (key.trim() == wanted && in_build
+                || key.trim().strip_prefix("build.") == Some(wanted))
         {
-            let trimmed = val.trim();
-            let unquoted = trimmed
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-                .unwrap_or(trimmed)
-                .trim();
-            if !unquoted.is_empty() {
-                return Some(unquoted.to_string());
+            let val = val.trim().trim_matches(['"', '\'']).trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
             }
         }
     }
@@ -419,25 +476,42 @@ mod tests {
 
     #[test]
     fn finds_the_target_dir_on_the_command_line() {
-        let mut cmd = Command::new("cargo");
-        cmd.args(["test", "--locked", "--target-dir", "/tmp/t", "-p", "x"]);
+        let dir = |args: &[&str]| target_dir(Command::new("mbx").args(args));
         assert_eq!(
-            target_dir_from_args(cmd.get_args()).as_deref(),
-            Some("/tmp/t")
+            dir(&["test", "--locked", "--target-dir", "/tmp/t", "-p", "x"]),
+            Some(PathBuf::from("/tmp/t"))
         );
-        let mut cmd = Command::new("cargo");
-        cmd.args(["build", "--target-dir=/tmp/u"]);
         assert_eq!(
-            target_dir_from_args(cmd.get_args()).as_deref(),
-            Some("/tmp/u")
+            dir(&["build", "--target-dir=/tmp/u"]),
+            Some(PathBuf::from("/tmp/u"))
         );
-        let mut cmd = Command::new("cargo");
-        cmd.args(["check", "--locked"]);
-        assert_eq!(target_dir_from_args(cmd.get_args()), None);
         // Arguments after `--` belong to the test/binary, not cargo.
-        let mut cmd = Command::new("cargo");
-        cmd.args(["test", "--", "--target-dir", "/tmp/not-cargo"]);
-        assert_eq!(target_dir_from_args(cmd.get_args()), None);
+        assert_ne!(
+            dir(&["test", "--", "--target-dir", "/tmp/not-cargo"]),
+            Some(PathBuf::from("/tmp/not-cargo"))
+        );
+    }
+
+    #[test]
+    fn recognises_project_rustflags_and_linkers() {
+        for cfg in [
+            "[build]\nrustflags = [\"--cfg\", \"tokio_unstable\"]",
+            "[target.'cfg(unix)']\nrustflags = \"-C target-cpu=native\"",
+            "[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"",
+            "target.x86_64-unknown-linux-gnu.linker = \"clang\"",
+            "include = [\"other.toml\"]",
+        ] {
+            assert!(config_sets_linker_or_flags(cfg), "{cfg}");
+        }
+        for cfg in [
+            "# rustflags = []\n[net]\noffline = true",
+            "[build]\nrustdocflags = []\ntarget-dir = \"t\"",
+        ] {
+            assert!(!config_sets_linker_or_flags(cfg), "{cfg}");
+        }
+        assert!(is_cargo_flags_env("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"));
+        assert!(!is_cargo_flags_env("CARGO_TARGET_DIR"));
+        assert!(!is_host_target("wasm32-unknown-unknown"));
     }
 
     #[test]
