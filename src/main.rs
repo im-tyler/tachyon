@@ -19,11 +19,11 @@ use cache::{clear_skip, find_workspace_root, is_skipped, list_skips, record_skip
 use detect::{Lang, detect_lang, extract_lang_flag};
 use linker::{apply_fast_linker, cargo_config_target_dir, detect_fast_linker};
 use router::{
-    has_cargo_only_check_flags, has_power_flag, is_blaze_unsupported_error, is_blaze_usage_error,
+    flag_value, has_cargo_only_check_flags, has_power_flag, has_release_flag,
+    is_blaze_unsupported_error, is_blaze_usage_error, release_flag, tool_args, without_flags,
 };
 use tools::{
-    ToolPaths, bun_supports_check, forge_backends, list_rustup_toolchains, pick_forge_toolchain,
-    tool_version, toolchain_has_forge_backend,
+    ForgePlan, ToolPaths, bun_supports_check, list_rustup_toolchains, plan_forge, tool_version,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -35,7 +35,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let (forced_lang, args) = extract_lang_flag(&raw_args);
+    let (forced_lang, args) = match extract_lang_flag(&raw_args) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("[tach] {msg}");
+            return ExitCode::from(2);
+        }
+    };
     if args.is_empty() {
         print_help();
         return ExitCode::SUCCESS;
@@ -80,11 +86,11 @@ tach {VERSION} — Tachyon build orchestrator for Rust, TypeScript, and C/C++
 USAGE:
   tach check [ARGS...]                 Fast type-check (Rust: Blaze->mbx | TS: ftl-ts->tsgo/bun/tsc | C/C++: ftlc->clang)
   tach build [ARGS...]                 Fast dev build  (Rust: mbx line-tables | TS: tsgo/tsc | C/C++: mbx exec / --ftl)
-  tach test [ARGS...]                  Run tests       (Rust: mbx or Forge --release | TS: bun/npm test)
+  tach test [ARGS...]                  Run tests       (Rust: mbx or Forge --release | TS: package.json script/vitest/jest/bun | C/C++: ctest/make test)
   tach release [ARGS...]               Fast optimized  (Rust: Forge zero-LLVM | TS: tsgo/tsc | C/C++: mbx exec)
   tach ship [ARGS...]                  Verified ship   (Rust: cargo+LLVM | TS: tsgo/tsc | C/C++: clang/gcc)
   tach bench <SUBCMD> [ARGS...]        Run any subcommand and print wall time
-  tach update [all|rust|ts|cpp] [--latest] [--no-toolchain]  Install pinned SHA-256-verified tools (and Forge's minimal rustup toolchain)
+  tach update [all|rust|ts|cpp] [--latest] [--force] [--no-toolchain]  Install pinned SHA-256-verified tools (and Forge's minimal rustup toolchain)
   tach doctor                          Inspect detected tools, linkers, skip-cache, and disk
   tach setup                           Print global install & mbx setup steps
 
@@ -125,7 +131,7 @@ fn dispatch_test(args: &[String], forced: Option<Lang>) -> ExitCode {
     match current_lang(args, forced) {
         Lang::Rust => run_rust_test(&paths, args),
         Lang::TypeScript => ts::run_ts_test(&paths, args),
-        Lang::Cpp => cpp::run_cpp_build(&paths, args, false, false),
+        Lang::Cpp => cpp::run_cpp_test(&paths, args),
     }
 }
 
@@ -148,13 +154,9 @@ fn dispatch_ship(args: &[String], forced: Option<Lang>) -> ExitCode {
 }
 
 fn run_rust_check(paths: &ToolPaths, args: &[String]) -> ExitCode {
-    let force_cargo = args.iter().any(|a| a == "--cargo");
-    let retry_blaze = args.iter().any(|a| a == "--retry-blaze");
-    let clean_args: Vec<String> = args
-        .iter()
-        .filter(|a| a.as_str() != "--cargo" && a.as_str() != "--retry-blaze")
-        .cloned()
-        .collect();
+    let force_cargo = tool_args(args).iter().any(|a| a == "--cargo");
+    let retry_blaze = tool_args(args).iter().any(|a| a == "--retry-blaze");
+    let clean_args = without_flags(args, &["--cargo", "--retry-blaze"]);
 
     if force_cargo || has_cargo_only_check_flags(&clean_args) {
         if !force_cargo {
@@ -239,53 +241,41 @@ fn run_rust_check(paths: &ToolPaths, args: &[String]) -> ExitCode {
 }
 
 fn run_rust_build(paths: &ToolPaths, args: &[String]) -> ExitCode {
-    let full_debug = args.iter().any(|a| a == "--full-debug");
-    let is_release = args.iter().any(|a| a == "--release" || a == "-r");
-    let mut cargs = vec!["build".to_string()];
-    cargs.extend(
-        args.iter()
-            .filter(|a| a.as_str() != "--full-debug")
-            .cloned(),
-    );
-    let fast_debug = !full_debug && !is_release;
-    run_mbx_or_cargo(paths, &cargs, true, fast_debug)
+    run_rust_dev(paths, "build", args)
 }
 
 fn run_rust_test(paths: &ToolPaths, args: &[String]) -> ExitCode {
-    let is_release = args.iter().any(|a| a == "--release" || a == "-r");
-    if is_release && paths.forge.is_some() {
-        return run_forge(paths, "test", args);
+    if has_release_flag(args)
+        && let Some(code) = try_forge(paths, "test", &without_flags(args, &["--full-debug"]))
+    {
+        return code;
     }
-    let full_debug = args.iter().any(|a| a == "--full-debug");
-    let mut cargs = vec!["test".to_string()];
-    cargs.extend(
-        args.iter()
-            .filter(|a| a.as_str() != "--full-debug")
-            .cloned(),
-    );
-    run_mbx_or_cargo(paths, &cargs, true, !full_debug && !is_release)
+    run_rust_dev(paths, "test", args)
+}
+
+fn run_rust_dev(paths: &ToolPaths, subcmd: &str, args: &[String]) -> ExitCode {
+    let full_debug = tool_args(args).iter().any(|a| a == "--full-debug");
+    let mut cargs = vec![subcmd.to_string()];
+    cargs.extend(without_flags(args, &["--full-debug"]));
+    run_mbx_or_cargo(paths, &cargs, true, !full_debug && !has_release_flag(args))
 }
 
 fn run_rust_release(paths: &ToolPaths, args: &[String]) -> ExitCode {
-    if paths.forge.is_none() {
-        eprintln!("[tach] forge not found -> mbx build --release");
-        let mut cargs = vec!["build".to_string(), "--release".to_string()];
-        cargs.extend_from_slice(args);
-        return run_mbx_or_cargo(paths, &cargs, true, false);
+    let mut full: Vec<String> = release_flag(args).iter().map(|s| s.to_string()).collect();
+    full.extend_from_slice(args);
+    if let Some(code) = try_forge(paths, "build", &full) {
+        return code;
     }
-    let mut fargs = Vec::with_capacity(args.len() + 1);
-    if !args.iter().any(|a| a == "--release" || a == "-r") {
-        fargs.push("--release".to_string());
-    }
-    fargs.extend_from_slice(args);
-    run_forge(paths, "build", &fargs)
+    full.insert(0, "build".to_string());
+    run_mbx_or_cargo(paths, &full, true, false)
 }
 
 fn run_rust_ship(paths: &ToolPaths, args: &[String]) -> ExitCode {
     let t0 = Instant::now();
     eprintln!("[tach] ship -> stock cargo build --release (LLVM)");
     let mut cmd = Command::new(&paths.cargo);
-    cmd.args(["build", "--release"])
+    cmd.arg("build")
+        .args(release_flag(args))
         .args(args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -320,71 +310,45 @@ fn run_bench(args: &[String], forced: Option<Lang>) -> ExitCode {
     code
 }
 
-fn run_forge(paths: &ToolPaths, subcmd: &str, args: &[String]) -> ExitCode {
-    let forge = paths.forge.as_ref().expect("forge checked by caller");
+/// Run a release build or test through Forge, or return `None` (after saying
+/// why) when Forge has no backend for the compiler this build must use.
+fn try_forge(paths: &ToolPaths, subcmd: &str, args: &[String]) -> Option<ExitCode> {
+    let fallback = |reason: &str| {
+        eprintln!("[tach] not using forge: {reason} -> release {subcmd} with LLVM");
+        None
+    };
+    let Some(forge) = &paths.forge else {
+        return fallback("forge not found");
+    };
+    let env_target = env::var("CARGO_BUILD_TARGET").ok();
+    let target = flag_value(args, "--target").or(env_target.as_deref());
+    let toolchain = match plan_forge(paths.forge_home.as_deref(), target) {
+        ForgePlan::Use(tc) => tc,
+        ForgePlan::Skip(reason) => return fallback(&reason),
+    };
+
     let t0 = Instant::now();
     let mut cmd = Command::new(forge);
     cmd.arg(subcmd);
-    if !has_power_flag(args) {
+    if !has_power_flag(tool_args(args)) {
         cmd.args(["--power", "max"]);
     }
     cmd.args(args);
     if let Some(fh) = &paths.forge_home {
         cmd.env("FORGE_HOME", fh);
     }
-    // Said plainly which compiler does the work: without a rustc Forge
-    // has a backend for, it prints one warning of its own and builds
-    // everything with LLVM, and the speed the README promises is not
-    // there.
-    let chosen_tc = pick_forge_toolchain(paths.forge_home.as_deref());
-    let note = match &chosen_tc {
+    match &toolchain {
         Some(tc) => {
             cmd.env("RUSTUP_TOOLCHAIN", tc);
-            if toolchain_has_forge_backend(tc, paths.forge_home.as_deref()) {
-                format!("(toolchain {tc}, zero LLVM)")
-            } else {
-                format!(
-                    "(toolchain {tc}): LLVM compiles this build; {}",
-                    forge_backend_hint(paths.forge_home.as_deref(), Some(tc))
-                )
-            }
+            eprintln!("[tach] forge {subcmd} (toolchain {tc}, zero LLVM)");
         }
-        None => format!(
-            ": LLVM compiles this build; {}",
-            forge_backend_hint(paths.forge_home.as_deref(), None)
-        ),
-    };
-    eprintln!("[tach] forge {subcmd} {note}");
+        None => eprintln!("[tach] forge {subcmd} (zero LLVM)"),
+    }
     let _linker_guard = apply_fast_linker(&mut cmd);
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    finish_status(&format!("forge {subcmd}"), cmd.status(), t0)
-}
-
-/// Why a Forge build runs on LLVM, and the one line that changes it.
-fn forge_backend_hint(forge_home: Option<&Path>, chosen: Option<&str>) -> String {
-    let backends = forge_backends(forge_home);
-    match backends.first() {
-        None => "no Forge backend is installed (run `tach update rust`)".to_string(),
-        Some(newest) => {
-            let env_forced = env::var("RUSTUP_TOOLCHAIN")
-                .ok()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            if env_forced && let Some(tc) = chosen {
-                format!(
-                    "RUSTUP_TOOLCHAIN={tc} overrides auto-selection (Forge backends: {}); unset it or run `rustup toolchain install {newest} --profile minimal`",
-                    backends.join(", ")
-                )
-            } else {
-                format!(
-                    "no installed rustc has a Forge backend ({}); `rustup toolchain install {newest} --profile minimal` gives it",
-                    backends.join(", ")
-                )
-            }
-        }
-    }
+    Some(finish_status(&format!("forge {subcmd}"), cmd.status(), t0))
 }
 
 fn run_mbx_or_cargo(
@@ -437,10 +401,7 @@ fn has_custom_target_dir(args: &[String]) -> bool {
     {
         return true;
     }
-    if args
-        .iter()
-        .any(|a| a == "--target-dir" || a.starts_with("--target-dir="))
-    {
+    if flag_value(args, "--target-dir").is_some() {
         return true;
     }
     let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
@@ -491,18 +452,12 @@ fn run_doctor() -> ExitCode {
     print_tool("mbx    ", paths.mbx.as_deref());
     print_tool("forge  ", paths.forge.as_deref());
     if let Some(fh) = &paths.forge_home {
-        let note = match pick_forge_toolchain(Some(fh)) {
-            Some(tc) if toolchain_has_forge_backend(&tc, Some(fh)) => {
-                format!("auto toolchain: {tc}")
+        let note = match plan_forge(Some(fh), None) {
+            ForgePlan::Use(Some(tc)) => format!("toolchain here: {tc}"),
+            ForgePlan::Use(None) => "matches the rustc on PATH".to_string(),
+            ForgePlan::Skip(reason) => {
+                format!("`tach release` uses LLVM here: {reason}")
             }
-            Some(tc) => format!(
-                "toolchain {tc} has no Forge backend, so `tach release` compiles with LLVM; {}",
-                forge_backend_hint(Some(fh), Some(&tc))
-            ),
-            None => format!(
-                "no rustc with a Forge backend is installed, so `tach release` compiles with LLVM; {}",
-                forge_backend_hint(Some(fh), None)
-            ),
         };
         println!("           FORGE_HOME={} ({note})", fh.display());
     }
@@ -651,7 +606,8 @@ fn parse_mbx_doctor_cache_dir(output: &str) -> Option<PathBuf> {
         let rest = trimmed
             .strip_prefix("ok")
             .or_else(|| trimmed.strip_prefix("warn"))
-            .map(str::trim_start)?;
+            .map(str::trim_start)
+            .unwrap_or("");
         let Some(after_cache) = rest.strip_prefix("cache") else {
             continue;
         };
@@ -723,7 +679,7 @@ target-dir = "/var/cache/cargo-target"
 offline = false
 "#;
         assert_eq!(
-            linker::toml_build_target_dir(cfg).as_deref(),
+            linker::toml_build_value(cfg, "target-dir").as_deref(),
             Some("/var/cache/cargo-target")
         );
 
@@ -731,18 +687,19 @@ offline = false
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
 "#;
-        assert_eq!(linker::toml_build_target_dir(other), None);
+        assert_eq!(linker::toml_build_value(other, "target-dir"), None);
 
         let commented = r#"
 [build]
 # target-dir = "/tmp/foo"
 "#;
-        assert_eq!(linker::toml_build_target_dir(commented), None);
+        assert_eq!(linker::toml_build_value(commented, "target-dir"), None);
     }
 
     #[test]
     fn parses_mbx_doctor_budget_and_cache_dir() {
         let sample = "\
+mbx 2.7.1
   ok  cache        /Users/tyler/Library/Application Support/mbx is writable
   ok  config       20.0 GiB budget, automatic gc enabled, managed targets enabled
 ";

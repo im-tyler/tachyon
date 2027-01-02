@@ -100,8 +100,8 @@ pub fn find_local_node_bin(start: &Path, bin: &str) -> Option<PathBuf> {
     let mut cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
     loop {
         let cand = cur.join("node_modules/.bin").join(bin);
-        if is_executable(&cand) {
-            return Some(cand);
+        if let Some(found) = resolve_executable(&cand) {
+            return Some(found);
         }
         if !cur.pop() {
             break;
@@ -128,26 +128,25 @@ fn parse_semver_major_minor(s: &str) -> Option<(u32, u32)> {
 }
 
 fn discover_forge(tools_root: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
-    if let Ok(p) = env::var("TACH_FORGE") {
-        let path = PathBuf::from(p);
-        if is_executable(&path) {
-            let home = env::var("FORGE_HOME")
-                .ok()
-                .map(PathBuf::from)
-                .or_else(|| path.parent().and_then(|p| p.parent()).map(Path::to_path_buf));
-            return (Some(path), home);
-        }
+    if let Ok(p) = env::var("TACH_FORGE")
+        && let Some(path) = resolve_executable(Path::new(&p))
+    {
+        let home = env::var("FORGE_HOME")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| path.parent().and_then(|p| p.parent()).map(Path::to_path_buf));
+        return (Some(path), home);
     }
 
     if let Some(p) = home_join(".forge/bin/forge")
-        && is_executable(&p)
+        && let Some(p) = resolve_executable(&p)
     {
         return (Some(p), home_join(".forge"));
     }
 
     if let Some(r) = tools_root {
         let p = r.join("forge/bin/forge");
-        if is_executable(&p) {
+        if let Some(p) = resolve_executable(&p) {
             return (Some(p), Some(r.join("forge")));
         }
     }
@@ -185,27 +184,154 @@ fn is_rust_forge(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn pick_forge_toolchain(forge_home: Option<&Path>) -> Option<String> {
-    if let Ok(tc) = env::var("RUSTUP_TOOLCHAIN")
-        && !tc.trim().is_empty()
-    {
-        return Some(tc);
-    }
+/// Which compiler a release build should use, and whether Forge can be it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgePlan {
+    /// Run Forge with this `RUSTUP_TOOLCHAIN` (`None`: no rustup, and the
+    /// `rustc` on `PATH` already matches a backend).
+    Use(Option<String>),
+    /// Forge has no backend for the compiler this build must use. Forge would
+    /// silently swap in another rustc (it ignores `RUSTUP_TOOLCHAIN` and
+    /// `rust-toolchain.toml` when it has no backend for them), so the build
+    /// goes to mbx/cargo instead.
+    Skip(String),
+}
 
-    let installed = list_rustup_toolchains();
-    forge_toolchains(forge_home).into_iter().find(|candidate| {
-        installed
-            .iter()
-            .any(|i| i == candidate || i.starts_with(&format!("{candidate}-")))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveToolchain {
+    pub name: String,
+    /// Chosen by the project or the caller (`rust-toolchain.toml`, a directory
+    /// override, `RUSTUP_TOOLCHAIN`), not just the user's default.
+    pub pinned: bool,
+}
+
+/// `target` is the explicit `--target` triple of the build, if any.
+pub fn plan_forge(forge_home: Option<&Path>, target: Option<&str>) -> ForgePlan {
+    let backends = forge_backends(forge_home);
+    if backends.is_empty() {
+        return ForgePlan::Skip("no Forge backend is installed (run `tach update rust`)".into());
+    }
+    if !has_rustup() {
+        let version = rustc_version(None);
+        return match version {
+            Some(v) if backends.contains(&v) => ForgePlan::Use(None),
+            _ => ForgePlan::Skip(format!(
+                "Forge has no backend for this rustc (it has {})",
+                backends.join(", ")
+            )),
+        };
+    }
+    let Some(active) = active_toolchain() else {
+        // e.g. a pinned toolchain that is not installed yet: cargo's rustup
+        // proxy installs it or explains why it cannot.
+        return ForgePlan::Skip("rustup could not resolve this project's toolchain".into());
+    };
+    let version = rustc_version(Some(&active.name));
+    choose_forge_toolchain(
+        &active,
+        version.as_deref(),
+        &backends,
+        &list_rustup_toolchains(),
+        |tc| target.is_none_or(|t| toolchain_has_target(tc, t)),
+    )
+}
+
+fn choose_forge_toolchain(
+    active: &ActiveToolchain,
+    active_version: Option<&str>,
+    backends: &[String],
+    installed: &[String],
+    usable: impl Fn(&str) -> bool,
+) -> ForgePlan {
+    let name = active.name.as_str();
+    if backends
+        .iter()
+        .any(|b| names_toolchain(name, b) || active_version == Some(b.as_str()))
+    {
+        return ForgePlan::Use(Some(name.to_string()));
+    }
+    let list = backends.join(", ");
+    if active.pinned {
+        return ForgePlan::Skip(format!(
+            "this project uses {name}, which Forge has no backend for (it has {list})"
+        ));
+    }
+    // A nightly/beta/custom default may be what the code needs: only a stable
+    // default is exchanged for another stable.
+    if !(name.starts_with("stable") || name.starts_with(|c: char| c.is_ascii_digit())) {
+        return ForgePlan::Skip(format!(
+            "your default toolchain {name} has no Forge backend (it has {list})"
+        ));
+    }
+    let stable = backends.iter().filter(|b| !b.starts_with("nightly"));
+    let mut missing_target = false;
+    for backend in stable {
+        if installed.iter().any(|i| names_toolchain(i, backend)) {
+            if usable(backend) {
+                return ForgePlan::Use(Some(backend.clone()));
+            }
+            missing_target = true;
+        }
+    }
+    if missing_target {
+        return ForgePlan::Skip(
+            "the installed Forge toolchain lacks this build's --target".to_string(),
+        );
+    }
+    ForgePlan::Skip(format!(
+        "no installed rustc has a Forge backend ({list}); `rustup toolchain install {} --profile minimal` gives it",
+        backends[0]
+    ))
+}
+
+/// Whether rustup toolchain `name` (`1.100.1-x86_64-unknown-linux-gnu`) is `version`.
+pub fn names_toolchain(name: &str, version: &str) -> bool {
+    name.strip_prefix(version)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+fn active_toolchain() -> Option<ActiveToolchain> {
+    let out = Command::new("rustup")
+        .args(["show", "active-toolchain"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_active_toolchain(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_active_toolchain(output: &str) -> Option<ActiveToolchain> {
+    let line = output.lines().find(|l| !l.trim().is_empty())?.trim();
+    let (name, reason) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    Some(ActiveToolchain {
+        name: name.to_string(),
+        pinned: reason.contains("overrid"),
     })
 }
 
-/// True when a toolchain is one Forge has a backend for (by name: a
-/// rustup toolchain `1.100.1-x86_64-unknown-linux-gnu` is `1.100.1`).
-pub fn toolchain_has_forge_backend(toolchain: &str, forge_home: Option<&Path>) -> bool {
-    forge_backends(forge_home)
-        .iter()
-        .any(|b| toolchain == b || toolchain.starts_with(&format!("{b}-")))
+/// `1.100.1` from `rustc 1.100.1 (20ddd0171 2026-11-25)`.
+fn rustc_version(toolchain: Option<&str>) -> Option<String> {
+    let mut cmd = Command::new("rustc");
+    cmd.arg("--version");
+    if let Some(tc) = toolchain {
+        cmd.env("RUSTUP_TOOLCHAIN", tc);
+    }
+    let out = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().nth(1).map(str::to_string)
+}
+
+fn toolchain_has_target(toolchain: &str, target: &str) -> bool {
+    Command::new("rustup")
+        .args(["target", "list", "--installed", "--toolchain", toolchain])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim() == target)
+        })
+        .unwrap_or(false)
 }
 
 /// The rustc versions Forge ships a backend for, newest first and the
@@ -233,47 +359,6 @@ pub fn forge_backends(forge_home: Option<&Path>) -> Vec<String> {
     backends.reverse();
     backends.into_iter().map(|(_, name)| name).collect()
 }
-
-/// Every toolchain Forge can use, the ones with a backend first; then
-/// any its manifest names (the rustc Forge itself was built with), which
-/// a build may still run with on LLVM.
-fn forge_toolchains(forge_home: Option<&Path>) -> Vec<String> {
-    let mut list = forge_backends(forge_home);
-    if let Some(home) = forge_home
-        && let Ok(manifest) = fs::read_to_string(home.join("manifest.json"))
-    {
-        for line in manifest.lines() {
-            for tc in extract_quoted_versions(line) {
-                if !list.contains(&tc) {
-                    list.push(tc);
-                }
-            }
-        }
-    }
-    list
-}
-
-fn extract_quoted_versions(line: &str) -> Vec<String> {
-    if !line.contains("rustc") && !line.contains("toolchain") {
-        return Vec::new();
-    }
-    line.split('"')
-        .map(str::trim)
-        .filter(|part| is_toolchain_version(part))
-        .map(str::to_string)
-        .collect()
-}
-
-fn is_toolchain_version(s: &str) -> bool {
-    if let Some(rest) = s.strip_prefix("1.") {
-        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
-    } else if let Some(rest) = s.strip_prefix("nightly-") {
-        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '-')
-    } else {
-        false
-    }
-}
-
 
 pub fn has_rustup() -> bool {
     Command::new("rustup")
@@ -315,13 +400,13 @@ pub fn tool_version(path: &Path) -> String {
 fn discover_tool(env_key: &str, candidates: &[Option<PathBuf>]) -> Option<PathBuf> {
     if let Ok(p) = env::var(env_key) {
         let path = PathBuf::from(p);
-        if is_executable(&path) {
-            return Some(path);
+        if let Some(found) = resolve_executable(&path) {
+            return Some(found);
         }
     }
     for cand in candidates.iter().flatten() {
-        if is_executable(cand) {
-            return Some(cand.clone());
+        if let Some(found) = resolve_executable(cand) {
+            return Some(found);
         }
     }
     None
@@ -426,14 +511,14 @@ fn compiled_checkout_tools_in(manifest: &Path) -> Option<PathBuf> {
 
 fn find_named_child(dir: &Path, binary: &str) -> Option<PathBuf> {
     let direct = dir.join(binary);
-    if is_executable(&direct) {
-        return Some(direct);
+    if let Some(found) = resolve_executable(&direct) {
+        return Some(found);
     }
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let p = entry.path().join(binary);
-        if is_executable(&p) {
-            return Some(p);
+        if let Some(found) = resolve_executable(&p) {
+            return Some(found);
         }
     }
     None
@@ -445,15 +530,37 @@ fn home_join(rel: &str) -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(rel))
 }
 
-fn find_in_path(binary: &str) -> Option<PathBuf> {
+pub fn find_in_path(binary: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let cand = dir.join(binary);
-        if is_executable(&cand) {
-            return Some(cand);
+        if let Some(found) = resolve_executable(&cand) {
+            return Some(found);
         }
     }
     None
+}
+
+/// Suffixes an executable may carry. Windows names them `bun.exe`, or
+/// `tsc.cmd` beside an extensionless shell script that it cannot run.
+const EXE_EXTENSIONS: &[&str] = if cfg!(windows) {
+    &[".exe", ".cmd", ".bat", ""]
+} else {
+    &[""]
+};
+
+/// The file that runs when `path` is meant as a command, if there is one.
+fn resolve_executable(path: &Path) -> Option<PathBuf> {
+    resolve_with_extensions(path, EXE_EXTENSIONS)
+}
+
+fn resolve_with_extensions(path: &Path, extensions: &[&str]) -> Option<PathBuf> {
+    extensions.iter().find_map(|ext| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(ext);
+        let cand = PathBuf::from(name);
+        is_executable(&cand).then_some(cand)
+    })
 }
 
 #[cfg(unix)]
@@ -525,35 +632,96 @@ mod tests {
             std::fs::create_dir_all(home.join("backend").join(b)).unwrap();
         }
         std::fs::write(home.join("backend").join("README.txt"), "not a backend").unwrap();
-        std::fs::write(
-            home.join("manifest.json"),
-            "{\"rustc_toolchain\": \"1.101.0\", \"rustc_toolchains\": [\"1.101.0\", \"1.100.1\", \"nightly-2026-12-01\"]}",
-        )
-        .unwrap();
         let strings = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
         assert_eq!(
             forge_backends(Some(&home)),
             strings(&["1.100.1", "1.100.0", "1.99.1", "nightly-2026-11-13"])
         );
-        // The manifest's build toolchains follow the backends, once, including nightly.
-        assert_eq!(
-            forge_toolchains(Some(&home)),
-            strings(&[
-                "1.100.1",
-                "1.100.0",
-                "1.99.1",
-                "nightly-2026-11-13",
-                "1.101.0",
-                "nightly-2026-12-01",
-            ])
-        );
-        assert!(toolchain_has_forge_backend(
-            "1.100.1-x86_64-unknown-linux-gnu",
-            Some(&home)
-        ));
-        assert!(!toolchain_has_forge_backend("1.99.0", Some(&home)));
-        assert!(!toolchain_has_forge_backend("1.101.0", Some(&home)));
         assert_eq!(forge_backends(None), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn active(name: &str, pinned: bool) -> ActiveToolchain {
+        ActiveToolchain {
+            name: name.into(),
+            pinned,
+        }
+    }
+
+    #[test]
+    fn parses_rustup_active_toolchain() {
+        assert_eq!(
+            parse_active_toolchain("1.98.0-aarch64-apple-darwin (default)\n"),
+            Some(active("1.98.0-aarch64-apple-darwin", false))
+        );
+        for reason in [
+            "(overridden by '/p/rust-toolchain.toml')",
+            "(directory override for '/p')",
+            "(environment override by RUSTUP_TOOLCHAIN)",
+            "(overridden by environment variable RUSTUP_TOOLCHAIN)",
+        ] {
+            assert_eq!(
+                parse_active_toolchain(&format!("1.98.0-x86_64-unknown-linux-gnu {reason}")),
+                Some(active("1.98.0-x86_64-unknown-linux-gnu", true))
+            );
+        }
+        assert_eq!(parse_active_toolchain(""), None);
+    }
+
+    #[test]
+    fn forge_never_replaces_a_pinned_or_nightly_toolchain() {
+        let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        let backends = v(&["1.100.1", "1.99.1", "nightly-2026-11-13"]);
+        let installed = v(&["1.98.0-x", "1.100.1-x"]);
+        let pick = |a: ActiveToolchain, version: &str, usable: bool| {
+            choose_forge_toolchain(&a, Some(version), &backends, &installed, |_| usable)
+        };
+        let is_skip = |p: ForgePlan| matches!(p, ForgePlan::Skip(_));
+
+        assert!(is_skip(pick(active("1.98.0-x", true), "1.98.0", true)));
+        assert!(is_skip(pick(active("nightly-x", false), "1.102.0-nightly", true)));
+        // A stable default may be exchanged, unless the target is missing there.
+        assert_eq!(
+            pick(active("1.98.0-x", false), "1.98.0", true),
+            ForgePlan::Use(Some("1.100.1".into()))
+        );
+        assert!(is_skip(pick(active("1.98.0-x", false), "1.98.0", false)));
+        // The active toolchain is kept when it has a backend, also as `stable`.
+        assert_eq!(
+            pick(active("stable-x", true), "1.99.1", true),
+            ForgePlan::Use(Some("stable-x".into()))
+        );
+        // Nothing suitable installed.
+        assert!(is_skip(choose_forge_toolchain(
+            &active("1.98.0-x", false),
+            Some("1.98.0"),
+            &backends,
+            &v(&["1.98.0-x"]),
+            |_| true
+        )));
+        assert!(!names_toolchain("1.100.10-x", "1.100.1"));
+    }
+
+    #[test]
+    fn finds_windows_style_executables() {
+        let dir = std::env::temp_dir().join(format!("tach-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["bun.exe", "tsc.cmd", "tsc"] {
+            let p = dir.join(f);
+            std::fs::write(&p, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let exts = [".exe", ".cmd", ".bat", ""];
+        let find = |n: &str| resolve_with_extensions(&dir.join(n), &exts);
+        assert_eq!(find("bun"), Some(dir.join("bun.exe")));
+        assert_eq!(find("bun.exe"), Some(dir.join("bun.exe")));
+        assert_eq!(find("tsc"), Some(dir.join("tsc.cmd")));
+        assert_eq!(find("none"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -19,6 +19,7 @@ tach update rust         # Blaze, mbx, Forge (+ Wild & mold on Linux)
 tach update ts           # ftl-ts (TypeScript checker, experimental)
 tach update cpp          # ftlc (C23/C++23 compiler, experimental)
 tach update --latest     # pull latest GitHub releases (verified via GitHub asset digests)
+tach update --force      # reinstall tools that are already current
 
 # 3. Verify detected tools, linkers, toolchains, and disk space
 tach doctor
@@ -41,20 +42,20 @@ tach bench <subcmd>      # Time any subcommand
 | Language | Status | `tach check` | `tach build` / `tach test` | `tach release` | `tach ship` (production) |
 |---|---|---|---|---|---|
 | **Rust** (`Cargo.toml`) | **Stable** | **[Blaze](https://github.com/indexable-inc/blaze)** → **[mbx](https://github.com/jdx/mr-boxington)** *(cached)* | **`mbx`** (`line-tables-only` debug + Linux `wild`/`mold`) | **[Forge](https://github.com/0xtlt/forge)** (2× faster, zero LLVM) | **stock `cargo --release` (LLVM)** |
-| **TypeScript** (`tsconfig.json`) | **Experimental** | **[ftl-ts](https://github.com/rysana-os/ftlc/blob/main/ts/readme.md)** `--noEmit` → **[tsgo](https://github.com/microsoft/typescript-go)** → **[bun check](https://github.com/oven-sh/bun)** (1.5+) → `tsc` *(cached)* | **`tsgo`** → **`tsc`** *(opt-in `--ftl`)* / `bun test` | **`tsgo`** → **`tsc`** | **`tsgo`** / **`tsc`** (official emit) |
-| **C / C++** (`.c`/`.cpp`, `CMakeLists.txt`, `Makefile`) | **Experimental** | **[ftlc](https://github.com/rysana-os/ftlc)** (direct files) → `clang`/`gcc` `-fsyntax-only` | **`mbx exec`** + `clang`/`gcc` *(opt-in `--ftl` for `ftlc`)* | **`mbx exec`** + `clang`/`gcc` | **`clang`/`gcc`** (`-O2`+) |
+| **TypeScript** (`tsconfig.json`) | **Experimental** | **[ftl-ts](https://github.com/rysana-os/ftlc/blob/main/ts/readme.md)** `--noEmit` → **[tsgo](https://github.com/microsoft/typescript-go)** → **[bun check](https://github.com/oven-sh/bun)** (1.5+) → `tsc` *(cached)* | **`tsgo`** → **`tsc`** *(opt-in `--ftl`)* / the `package.json` `test` script, else Vitest, Jest, or `bun test` | **`tsgo`** → **`tsc`** | **`tsgo`** / **`tsc`** (official emit) |
+| **C / C++** (`.c`/`.cpp`, `CMakeLists.txt`, `Makefile`) | **Experimental** | **[ftlc](https://github.com/rysana-os/ftlc)** (direct files) → `clang`/`gcc` `-fsyntax-only` | **`mbx exec`** + `clang`/`gcc` *(opt-in `--ftl` for `ftlc`)* / `ctest` or `make test` | **`mbx exec`** + `clang`/`gcc` | **`clang`/`gcc`** (`-O2`+) |
 
 ### Why these defaults?
 - **Rust (stable):** `Blaze` checks 350k+ LOC in `0.67 s`; `mbx` shares compiled crates across worktrees using real `rustc` (up to `13×` on an identical-code worktree; typically ~25–50% faster on workspaces with local edits or many incremental test targets); `Forge` cuts release builds up to `2×` with bit-exact codegen; `tach ship` keeps LLVM for final shipping artifacts.
 
-  `tach release` uses Forge's backend only when an installed rustc is one Forge ships a backend for (its `backend/` directory names them). `tach update` automatically installs Forge's newest matching toolchain via `rustup toolchain install <ver> --profile minimal` (without changing your default toolchain; pass `--no-toolchain` or `TACH_NO_RUSTUP=1` to skip). On any other rustc, Forge compiles with LLVM: `tach doctor` and `tach release` both say so and name the `rustup` command that changes it.
-- **TypeScript (experimental):** `ftl-ts` is 2–5× faster than `bun check` on `--noEmit` and uses clean exit codes (`2` = real TS errors vs `1`/`70` = unsupported feature), making automatic fallback surgical. Emit stays on official `tsgo`/`tsc` since `ftl-ts` emit is beta. Marked experimental while `ftl-ts` matures and bundler/test-runner routing (`package.json` scripts, Vitest/Jest vs `bun test`) is still evolving.
-- **C / C++ (experimental):** `ftlc` is ~40× faster on standalone all-source C23/C++23 compiles, but deliberately skips `.a`/`.so` linking and macOS `-framework`. For CMake/Make projects, `mbx exec` + `clang`/`gcc` caches objects across worktrees, while `ftlc` handles fast direct compiles and `--ftl` opt-in. Marked experimental while `ftlc` matures and CMake/Make/`ctest` project integration is still early.
+  `tach release` uses Forge's backend only when an installed rustc is one Forge ships a backend for (its `backend/` directory names them). `tach update` automatically installs Forge's newest matching toolchain via `rustup toolchain install <ver> --profile minimal` (without changing your default toolchain; pass `--no-toolchain` or `TACH_NO_RUSTUP=1` to skip). A project's own compiler always wins: when `rust-toolchain.toml`, a directory override, `RUSTUP_TOOLCHAIN`, or a nightly default selects a rustc Forge has no backend for, `tach release` and `tach test --release` build with `mbx`/`cargo` and LLVM instead (Forge itself would swap the compiler). `tach doctor` and `tach release` both say so and why.
+- **TypeScript (experimental):** `ftl-ts` is 2–5× faster than `bun check` on `--noEmit` and uses clean exit codes (`2` = real TS errors vs `1`/`70` = unsupported feature), making automatic fallback surgical. Emit stays on official `tsgo`/`tsc` since `ftl-ts` emit is beta. Marked experimental while `ftl-ts` matures and bundler routing is still evolving.
+- **C / C++ (experimental):** `ftlc` is ~40× faster on standalone all-source C23/C++23 compiles, but deliberately skips `.a`/`.so` linking and macOS `-framework`. For CMake/Make projects, `mbx exec` + `clang`/`gcc` caches objects across worktrees, while `ftlc` handles fast direct compiles and `--ftl` opt-in. Marked experimental while `ftlc` matures and CMake/Make project integration is still early.
 
 ### Cross-Platform Fast Linkers
 
 - **macOS (Apple Silicon):** Uses Apple's fast native `ld-prime` (~0.7 s on a 387k-line crate).
-- **Linux (`x86_64` / `aarch64`):** `tach update rust` pulls both **[Wild](https://github.com/wild-linker/wild)** and **[mold](https://github.com/rui314/mold)**. `tach` automatically injects Wild (via `-C linker=clang -C link-arg=--ld-path=<wild>` when `clang` is present, or a GCC-compatible `-B<shim-dir>` with `ld -> wild`), falling back to `mold` (`-fuse-ld=mold`), then `lld`, without overriding custom `RUSTFLAGS`. Override anytime via `TACH_LINKER=wild|mold|lld|default`.
+- **Linux (`x86_64` / `aarch64`):** `tach update rust` pulls both **[Wild](https://github.com/wild-linker/wild)** and **[mold](https://github.com/rui314/mold)**. `tach` automatically injects Wild for host builds (via `-C linker=clang -C link-arg=--ld-path=<wild>` when `clang` is present, or a GCC-compatible `-B<shim-dir>` with `ld -> wild`), falling back to `mold` (`-fuse-ld=mold`), then `lld`, without overriding custom `RUSTFLAGS`. The injection uses `RUSTFLAGS`, which would make Cargo ignore `rustflags` from `.cargo/config.toml`, so projects that set `rustflags` or a `linker` there keep their settings and Cargo's linker. Override anytime via `TACH_LINKER=wild|mold|lld|default`.
 
 ---
 
@@ -84,7 +85,7 @@ Measured Dec 2026 on an Apple M4 (10 cores, 24 GB) against a 387k-line Rust data
 
 - **Fresh worktrees (`mbx`):** The `13×` headline above is an identical-code worktree where nearly every crate is a cache hit. On workspaces with local edits or many incremental test targets (which `mbx` rebuilds per worktree by design), expect roughly **25–50% faster** builds (e.g., `57.9 s → 30.4 s` and `91.0 s → 61.2 s` on a 450-crate Linux workspace).
 - **Type checks (`Blaze`):** Sub-second on pure-Rust crates; workspaces with unsupported native build scripts fall back to `mbx check` automatically and share that skip once per repository across all worktrees.
-- **Release builds (`Forge`):** Requires a `rustc` toolchain Forge ships a backend for (`tach doctor` shows which); otherwise Forge falls back to LLVM. On a 2,137-test float-heavy Linux x86_64 release suite, Forge matched LLVM bit-for-bit (`104 s → 83 s`).
+- **Release builds (`Forge`):** Requires a `rustc` toolchain Forge ships a backend for (`tach doctor` shows which); otherwise `tach` builds with LLVM. On a 2,137-test float-heavy Linux x86_64 release suite, Forge matched LLVM bit-for-bit (`104 s → 83 s`).
 - **Mixing `tach` and plain `cargo`:** On Linux, `tach` injects the fast linker via `RUSTFLAGS`, which changes Cargo's unit fingerprints — avoid alternating `cargo` and `tach` on the same target directory, or set `TACH_LINKER=default` (`tach` warns once when it detects this).
 
 ---

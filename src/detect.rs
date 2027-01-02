@@ -1,6 +1,8 @@
 use std::env;
 use std::path::Path;
 
+use crate::router::tool_args;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     Rust,
@@ -27,21 +29,31 @@ impl Lang {
     }
 }
 
-/// Strip `--lang <val>` or `--lang=<val>` from `args`, returning `(override, remaining_args)`.
-pub fn extract_lang_flag(args: &[String]) -> (Option<Lang>, Vec<String>) {
+/// Strip `--lang <val>` or `--lang=<val>` (before any `--`) from `args`, returning
+/// `(override, remaining_args)`, or a message when the language is unknown.
+pub fn extract_lang_flag(args: &[String]) -> Result<(Option<Lang>, Vec<String>), String> {
+    let parse = |source: &str, val: &str| {
+        Lang::parse(val)
+            .map(Some)
+            .ok_or_else(|| format!("unknown language `{val}` in {source} (use rust, ts, or cpp)"))
+    };
     let mut forced = None;
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
+        if a == "--" {
+            out.extend_from_slice(&args[i..]);
+            break;
+        }
         if a == "--lang" {
-            if let Some(next) = args.get(i + 1) {
-                forced = Lang::parse(next);
-                i += 2;
-                continue;
-            }
-        } else if let Some(val) = a.strip_prefix("--lang=") {
-            forced = Lang::parse(val);
+            let val = args.get(i + 1).ok_or("--lang needs a value (rust, ts, or cpp)")?;
+            forced = parse("--lang", val)?;
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--lang=") {
+            forced = parse("--lang", val)?;
             i += 1;
             continue;
         }
@@ -50,10 +62,11 @@ pub fn extract_lang_flag(args: &[String]) -> (Option<Lang>, Vec<String>) {
     }
     if forced.is_none()
         && let Ok(env_lang) = env::var("TACH_LANG")
+        && !env_lang.trim().is_empty()
     {
-        forced = Lang::parse(&env_lang);
+        forced = parse("TACH_LANG", env_lang.trim())?;
     }
-    (forced, out)
+    Ok((forced, out))
 }
 
 /// Detect project language from explicit file arguments or nearest project marker.
@@ -63,7 +76,7 @@ pub fn detect_lang(cwd: &Path, args: &[String], forced: Option<Lang>) -> Lang {
     }
 
     // 1. Explicit source file arguments take precedence
-    for a in args {
+    for a in tool_args(args) {
         if a.starts_with('-') {
             continue;
         }
@@ -128,13 +141,20 @@ mod tests {
 
     #[test]
     fn extracts_lang_flag() {
-        let (l, rest) = extract_lang_flag(&s(&["--lang", "ts", "--noEmit"]));
+        let (l, rest) = extract_lang_flag(&s(&["--lang", "ts", "--noEmit"])).unwrap();
         assert_eq!(l, Some(Lang::TypeScript));
         assert_eq!(rest, s(&["--noEmit"]));
 
-        let (l2, rest2) = extract_lang_flag(&s(&["--lang=cpp", "main.cpp"]));
+        let (l2, rest2) = extract_lang_flag(&s(&["--lang=cpp", "main.cpp"])).unwrap();
         assert_eq!(l2, Some(Lang::Cpp));
         assert_eq!(rest2, s(&["main.cpp"]));
+
+        assert!(extract_lang_flag(&s(&["--lang", "pyton", "check"])).is_err());
+        assert!(extract_lang_flag(&s(&["check", "--lang"])).is_err());
+        let (l3, rest3) =
+            extract_lang_flag(&s(&["--lang=ts", "test", "--", "--lang", "x"])).unwrap();
+        assert_eq!(l3, Some(Lang::TypeScript));
+        assert_eq!(rest3, s(&["test", "--", "--lang", "x"]));
     }
 
     #[test]

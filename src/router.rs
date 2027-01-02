@@ -1,3 +1,45 @@
+/// The arguments meant for the build tool: everything before `--`, after which
+/// they belong to the test binary or program being run.
+pub fn tool_args(args: &[String]) -> &[String] {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    &args[..end]
+}
+
+pub fn has_release_flag(args: &[String]) -> bool {
+    tool_args(args).iter().any(|a| a == "--release" || a == "-r")
+}
+
+/// `--release`, unless the arguments already choose a profile (cargo rejects
+/// the flag twice and together with `--profile`).
+pub fn release_flag(args: &[String]) -> &'static [&'static str] {
+    let chosen = has_release_flag(args)
+        || tool_args(args)
+            .iter()
+            .any(|a| a == "--profile" || a.starts_with("--profile="));
+    if chosen { &[] } else { &["--release"] }
+}
+
+/// Value of `--flag value` or `--flag=value` before `--`.
+pub fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let args = tool_args(args);
+    args.iter().enumerate().find_map(|(i, a)| {
+        if a == flag {
+            return args.get(i + 1).map(String::as_str);
+        }
+        a.strip_prefix(flag)?.strip_prefix('=')
+    })
+}
+
+/// Remove a `tach`-only flag, leaving arguments after `--` alone.
+pub fn without_flags(args: &[String], flags: &[&str]) -> Vec<String> {
+    let own = tool_args(args).len();
+    args.iter()
+        .enumerate()
+        .filter(|(i, a)| *i >= own || !flags.contains(&a.as_str()))
+        .map(|(_, a)| a.clone())
+        .collect()
+}
+
 /// Returns true if the arguments contain Cargo-specific flags that Blaze's
 /// `blaze check` CLI does not understand, so `tach check` should route directly
 /// to `mbx check` (or `cargo check`).
@@ -28,7 +70,7 @@ pub fn has_cargo_only_check_flags(args: &[String]) -> bool {
         "--offline",
         "--frozen",
     ];
-    args.iter().any(|a| {
+    tool_args(args).iter().any(|a| {
         CARGO_FLAGS.contains(&a.as_str())
             || a.starts_with("--package=")
             || a.starts_with("--features=")
@@ -104,6 +146,23 @@ pub fn has_power_flag(args: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_after_the_separator_are_not_ours() {
+        let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        assert!(has_release_flag(&v(&["-r"])));
+        assert!(!has_release_flag(&v(&["--", "--release"])));
+        assert_eq!(release_flag(&v(&["--", "--release"])), ["--release"]);
+        assert!(release_flag(&v(&["--release"])).is_empty());
+        assert!(release_flag(&v(&["--profile=dist"])).is_empty());
+        assert_eq!(flag_value(&v(&["--target", "wasm"]), "--target"), Some("wasm"));
+        assert_eq!(flag_value(&v(&["--target=wasm"]), "--target"), Some("wasm"));
+        assert_eq!(flag_value(&v(&["--target-dir=x"]), "--target"), None);
+        assert_eq!(
+            without_flags(&v(&["--ftl", "a", "--", "--ftl"]), &["--ftl"]),
+            v(&["a", "--", "--ftl"])
+        );
+    }
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|x| x.to_string()).collect()

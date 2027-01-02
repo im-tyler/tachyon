@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode};
 use crate::pins::{ToolPin, lookup_pin};
 use crate::sha256::{is_valid_sha256_hex, verify_file};
 use crate::tools::{
-    find_tools_root_or_default, forge_backends, has_rustup, list_rustup_toolchains,
+    find_tools_root_or_default, forge_backends, has_rustup, list_rustup_toolchains, names_toolchain,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +15,7 @@ struct UpdateArgs {
     scope: String,
     latest: bool,
     no_toolchain: bool,
+    force: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,11 +62,13 @@ fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
     let mut scope: Option<String> = None;
     let mut latest = false;
     let mut no_toolchain = false;
+    let mut force = false;
 
     for arg in args {
         match arg.as_str() {
             "--latest" => latest = true,
             "--no-toolchain" => no_toolchain = true,
+            "--force" => force = true,
             a if a.starts_with('-') => {
                 return Err(format!("unknown flag `{a}`"));
             }
@@ -90,6 +93,7 @@ fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
         scope,
         latest,
         no_toolchain,
+        force,
     })
 }
 
@@ -98,7 +102,7 @@ pub fn run_update(args: &[String]) -> ExitCode {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("[tach update] {msg}");
-            eprintln!("usage: tach update [all|rust|ts|cpp] [--latest] [--no-toolchain]");
+            eprintln!("usage: tach update [all|rust|ts|cpp] [--latest] [--force] [--no-toolchain]");
             return ExitCode::from(2);
         }
     };
@@ -134,7 +138,7 @@ pub fn run_update(args: &[String]) -> ExitCode {
                 "jdx/mr-boxington",
                 &format!("mbx-{triple}.tar.gz"),
                 &tools_root.join("mbx"),
-                parsed.latest,
+                &parsed,
                 &mut release_cache,
             );
             let forge_dir = tools_root.join("forge");
@@ -143,7 +147,7 @@ pub fn run_update(args: &[String]) -> ExitCode {
                 "0xtlt/forge",
                 &format!("forge-{{TAG}}-{triple}.tar.gz"),
                 &forge_dir,
-                parsed.latest,
+                &parsed,
                 &mut release_cache,
             );
             ok &= forge_ok;
@@ -155,7 +159,7 @@ pub fn run_update(args: &[String]) -> ExitCode {
                 "indexable-inc/blaze",
                 &format!("blaze-{{TAG}}-{triple}.tar.gz"),
                 &tools_root.join("blaze"),
-                parsed.latest,
+                &parsed,
                 &mut release_cache,
             );
             if let Some(mold_arch) = mold_linux_arch() {
@@ -164,7 +168,7 @@ pub fn run_update(args: &[String]) -> ExitCode {
                     "wild-linker/wild",
                     &format!("wild-linker-{{TAG}}-{triple}.tar.gz"),
                     &tools_root.join("wild"),
-                    parsed.latest,
+                    &parsed,
                     &mut release_cache,
                 );
                 ok &= update_tarball(
@@ -172,7 +176,7 @@ pub fn run_update(args: &[String]) -> ExitCode {
                     "rui314/mold",
                     &format!("mold-{{VERSION}}-{mold_arch}.tar.gz"),
                     &tools_root.join("mold"),
-                    parsed.latest,
+                    &parsed,
                     &mut release_cache,
                 );
             }
@@ -193,8 +197,8 @@ pub fn run_update(args: &[String]) -> ExitCode {
                     "ftl-ts",
                     "rysana-os/ftlc",
                     &format!("ftl-ts-{suffix}"),
-                    &ftl_dir.join("ftl-ts"),
-                    parsed.latest,
+                    &ftl_dir.join(format!("ftl-ts{}", env::consts::EXE_SUFFIX)),
+                    &parsed,
                     &mut release_cache,
                 );
             }
@@ -203,8 +207,8 @@ pub fn run_update(args: &[String]) -> ExitCode {
                     "ftlc",
                     "rysana-os/ftlc",
                     &format!("ftlc-{suffix}"),
-                    &ftl_dir.join("ftlc"),
-                    parsed.latest,
+                    &ftl_dir.join(format!("ftlc{}", env::consts::EXE_SUFFIX)),
+                    &parsed,
                     &mut release_cache,
                 );
             }
@@ -233,7 +237,7 @@ fn plan_forge_toolchain(backends: &[String], installed: &[String]) -> ForgeToolc
     if let Some(existing) = backends.iter().find(|backend| {
         installed
             .iter()
-            .any(|i| i == *backend || i.starts_with(&format!("{backend}-")))
+            .any(|i| names_toolchain(i, backend))
     }) {
         return ForgeToolchainAction::AlreadyInstalled(existing.clone());
     }
@@ -335,22 +339,54 @@ fn resolve_target(
     Ok((info.tag.clone(), asset, sha256))
 }
 
+/// Written into an unpacked tool's directory: the digest of its archive.
+const STAMP: &str = ".tach-sha256";
+
+/// Whether `dest` was installed from the archive with this digest.
+fn is_current(dest: &Path, stamp: &Path, sha256: &str) -> bool {
+    dest.exists() && fs::read_to_string(stamp).is_ok_and(|s| s.trim() == sha256)
+}
+
+/// Put `new` in the place of `dest`, which stays as it was if that fails.
+fn replace_dir(new: &Path, dest: &Path) -> std::io::Result<()> {
+    let old = PathBuf::from(format!("{}.old", dest.display()));
+    let _ = fs::remove_dir_all(&old);
+    let had_old = dest.exists();
+    if had_old {
+        fs::rename(dest, &old)?;
+    }
+    if let Err(e) = fs::rename(new, dest) {
+        if had_old {
+            let _ = fs::rename(&old, dest);
+        }
+        return Err(e);
+    }
+    let _ = fs::remove_dir_all(&old);
+    Ok(())
+}
+
 fn update_single_binary(
     name: &str,
     repo: &'static str,
     asset_pattern: &str,
     dest: &Path,
-    latest: bool,
+    opts: &UpdateArgs,
     cache: &mut HashMap<&'static str, ReleaseInfo>,
 ) -> bool {
     let (tag, asset, expected_sha256) =
-        match resolve_target(name, repo, asset_pattern, latest, cache) {
+        match resolve_target(name, repo, asset_pattern, opts.latest, cache) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("  [fail] {name}: {e}");
                 return false;
             }
         };
+
+    let stamp = PathBuf::from(format!("{}.sha256", dest.display()));
+    if !opts.force && is_current(dest, &stamp, &expected_sha256) {
+        println!("  [ok]   {name} {tag} (already installed)");
+        return true;
+    }
 
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
     println!("  [pull] {name} {tag} <- {asset}");
@@ -395,6 +431,7 @@ fn update_single_binary(
         return false;
     }
 
+    let _ = fs::write(&stamp, &expected_sha256);
     println!("  [ok]   {name} {tag} (sha256 verified)");
     true
 }
@@ -404,17 +441,22 @@ fn update_tarball(
     repo: &'static str,
     asset_pattern: &str,
     dest: &Path,
-    latest: bool,
+    opts: &UpdateArgs,
     cache: &mut HashMap<&'static str, ReleaseInfo>,
 ) -> bool {
     let (tag, asset, expected_sha256) =
-        match resolve_target(name, repo, asset_pattern, latest, cache) {
+        match resolve_target(name, repo, asset_pattern, opts.latest, cache) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("  [fail] {name}: {e}");
                 return false;
             }
         };
+
+    if !opts.force && is_current(dest, &dest.join(STAMP), &expected_sha256) {
+        println!("  [ok]   {name} {tag} (already installed)");
+        return true;
+    }
 
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
     println!("  [pull] {name} {tag} <- {asset}");
@@ -457,9 +499,9 @@ fn update_tarball(
         return false;
     }
 
-    let _ = fs::remove_dir_all(dest);
-    if let Err(e) = fs::rename(&tmp_dir, dest) {
-        eprintln!("  [fail] {name}: rename failed: {e}");
+    let _ = fs::write(tmp_dir.join(STAMP), &expected_sha256);
+    if let Err(e) = replace_dir(&tmp_dir, dest) {
+        eprintln!("  [fail] {name}: could not replace {}: {e}", dest.display());
         let _ = fs::remove_dir_all(&tmp_dir);
         return false;
     }
@@ -495,7 +537,7 @@ fn expand_asset_pattern(pattern: &str, tag: &str) -> String {
 }
 
 /// Extract a direct string property from a JSON object at brace depth 1.
-fn extract_top_level_string(json: &str, target_key: &str) -> Option<String> {
+pub fn extract_top_level_string(json: &str, target_key: &str) -> Option<String> {
     let bytes = json.as_bytes();
     let mut i = 0;
     let mut obj_depth: i32 = 0;
@@ -543,7 +585,7 @@ fn extract_top_level_string(json: &str, target_key: &str) -> Option<String> {
 /// Extract `asset_name -> sha256_hex` from the top-level `"assets": [ ... ]` array.
 fn extract_asset_digests(json: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Some(assets_slice) = find_top_level_array(json, "assets") else {
+    let Some(assets_slice) = find_top_level_container(json, "assets", b'[') else {
         return map;
     };
 
@@ -583,7 +625,9 @@ fn extract_asset_digests(json: &str) -> HashMap<String, String> {
     map
 }
 
-fn find_top_level_array<'a>(json: &'a str, target_key: &str) -> Option<&'a str> {
+/// The array (`open` = `[`) or object (`{`) stored under a key of a JSON object,
+/// delimiters included.
+pub fn find_top_level_container<'a>(json: &'a str, target_key: &str, open: u8) -> Option<&'a str> {
     let bytes = json.as_bytes();
     let mut i = 0;
     let mut obj_depth: i32 = 0;
@@ -598,9 +642,10 @@ fn find_top_level_array<'a>(json: &'a str, target_key: &str) -> Option<&'a str> 
                     let after_ws = skip_ws(bytes, i);
                     if after_ws < bytes.len() && bytes[after_ws] == b':' {
                         let val_start = skip_ws(bytes, after_ws + 1);
-                        if s == target_key && val_start < bytes.len() && bytes[val_start] == b'[' {
-                            let end = find_matching_delim(json, val_start, b'[', b']')?;
-                            return Some(&json[val_start + 1..end]);
+                        if s == target_key && val_start < bytes.len() && bytes[val_start] == open {
+                            let close = if open == b'[' { b']' } else { b'}' };
+                            let end = find_matching_delim(json, val_start, open, close)?;
+                            return Some(&json[val_start..=end]);
                         }
                         i = after_ws + 1;
                     }
@@ -712,6 +757,7 @@ mod tests {
                 scope: "all".into(),
                 latest: false,
                 no_toolchain: false,
+                force: false,
             }
         );
         assert_eq!(
@@ -720,6 +766,7 @@ mod tests {
                 scope: "rust".into(),
                 latest: true,
                 no_toolchain: false,
+                force: false,
             }
         );
         assert_eq!(
@@ -728,6 +775,7 @@ mod tests {
                 scope: "ts".into(),
                 latest: true,
                 no_toolchain: true,
+                force: false,
             }
         );
         assert!(parse_update_args(&s(&["--bogus"])).is_err());
@@ -789,6 +837,28 @@ mod tests {
             Some("417a77cbc04ad9f10eb24821d1a8f0dce092b093880c4b792d82a4248575b460")
         );
         assert!(!info.asset_digests.contains_key("SHA256SUMS"));
+    }
+
+    #[test]
+    fn replaces_a_tool_and_knows_it_is_current() {
+        let dir = std::env::temp_dir().join(format!("tach-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (new, dest) = (dir.join("new"), dir.join("dest"));
+        fs::create_dir_all(&new).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("old-file"), "").unwrap();
+        assert!(!is_current(&dest, &dest.join(STAMP), "abc"));
+
+        fs::write(new.join(STAMP), "abc").unwrap();
+        replace_dir(&new, &dest).unwrap();
+        assert!(!dest.join("old-file").exists());
+        assert!(is_current(&dest, &dest.join(STAMP), "abc"));
+        assert!(!is_current(&dest, &dest.join(STAMP), "def"));
+
+        // A failed swap leaves the working install in place.
+        assert!(replace_dir(&dir.join("missing"), &dest).is_err());
+        assert!(is_current(&dest, &dest.join(STAMP), "abc"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
